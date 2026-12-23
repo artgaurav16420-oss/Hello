@@ -12,6 +12,10 @@ from here for backward compatibility.
 
 from __future__ import annotations
 
+# OSQP must be imported BEFORE numpy/pandas on some Windows/3.13/NumPy2.x builds
+# to avoid silent process termination due to ABI initialisation ordering.
+import osqp  # noqa: F401 - pre-imported before numeric stack; also re-exported
+
 import hashlib
 import logging
 from collections import deque
@@ -160,10 +164,9 @@ def _materialize_full_log_rets(
     col_to_idx = {
         sym: i for i, sym in enumerate(ctx.log_rets_full_columns)
     }
-    active_cols = set(ctx.log_rets.columns)
     present = [
         sym for sym in symbols
-        if sym in col_to_idx and sym in active_cols
+        if sym in col_to_idx
     ]
     end = min(
         int(ctx.log_rets_full_end),
@@ -1445,17 +1448,11 @@ _LAZY_OPTIMIZER_EXPORTS = frozenset({
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily re-export optimizer symbols and the osqp module.
+    """Lazily re-export optimizer symbols.
 
-    Delays loading the OSQP/scipy solver stack until an optimizer symbol is
-    actually used, so ``import momentum_engine`` stays free of solver imports.
+    Delays loading the optimizer module until an optimizer symbol is actually
+    used, so ``import momentum_engine`` avoids importing it eagerly.
     """
-    if name == "osqp":
-        import importlib
-
-        value: Any = importlib.import_module("osqp")
-        globals()[name] = value
-        return value
     if name in _LAZY_OPTIMIZER_EXPORTS:
         import momentum_optimizer
 
@@ -1466,4 +1463,4 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> List[str]:
-    return sorted(set(globals()) | _LAZY_OPTIMIZER_EXPORTS | {"osqp"})
+    return sorted(set(globals()) | _LAZY_OPTIMIZER_EXPORTS)

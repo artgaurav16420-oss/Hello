@@ -1928,6 +1928,47 @@ def test_record_current_volatility_tail_equivalent_to_full_history():
         assert list(state_new.vol_hist[sym]) == list(state_old.vol_hist[sym])
 
 
+def test_materialize_full_log_rets_keeps_off_universe_held_symbols():
+    """Held symbols outside the bounded active window keep full history."""
+    from momentum_engine import (
+        RebalanceContext,
+        _materialize_full_log_rets,
+    )
+
+    n_days = 60
+    idx = pd.date_range("2020-01-02", periods=n_days, freq="B")
+    rng = np.random.default_rng(17)
+    full_log = pd.DataFrame(
+        rng.normal(0.001, 0.01, size=(n_days, 3)),
+        index=idx,
+        columns=["A", "B", "OFF"],
+    )
+    bounded = full_log[["A", "B"]].tail(20)
+    ctx = RebalanceContext(
+        active_symbols=["A", "B"],
+        log_rets=bounded,
+        valuation_prices=np.array([100.0, 100.0]),
+        exec_prices=np.array([100.0, 100.0]),
+        pv=1e6,
+        adv_vector=np.ones(2) * 1e6,
+        prev_weights={},
+        regime_score=0.5,
+        gross_exposure=1.0,
+        sector_labels=None,
+        cfg=UltimateConfig(),
+        state=PortfolioState(cash=1e6),
+        rebalance_date=idx[-1],
+        log_rets_full_arr=full_log.values,
+        log_rets_full_index=idx,
+        log_rets_full_columns=list(full_log.columns),
+        log_rets_full_end=n_days,
+    )
+
+    reconstructed = _materialize_full_log_rets(ctx, ["A", "OFF"])
+
+    pd.testing.assert_frame_equal(reconstructed, full_log[["A", "OFF"]])
+
+
 def test_pipeline_optimizer_and_cvar_use_reconstructed_full_history(monkeypatch):
     """F-062: bounded context source reconstructs optimizer/CVaR full frames."""
     import momentum_engine as me
@@ -2021,7 +2062,7 @@ def test_pipeline_optimizer_and_cvar_use_reconstructed_full_history(monkeypatch)
     assert state_bounded.last_known_volatility == state_full.last_known_volatility
 
 
-def test_momentum_engine_import_does_not_load_solver_stack_or_mutate_warnings():
+def test_momentum_engine_import_preloads_osqp_before_numeric_stack_without_side_effects():
     import os
     import subprocess
     import sys
@@ -2031,10 +2072,11 @@ def test_momentum_engine_import_does_not_load_solver_stack_or_mutate_warnings():
     repo_root = Path(__file__).resolve().parent
     code = textwrap.dedent(
         """
+        import builtins
+        import osqp_preimport  # noqa: F401 - pre-import native stack on Windows
+        import pandas  # pre-imported to isolate engine side effects
         import sys
         import warnings
-        import numpy  # pre-import numeric stack to isolate engine side effects
-        import pandas
 
         before_filters = list(warnings.filters)
         calls = []
@@ -2045,16 +2087,28 @@ def test_momentum_engine_import_does_not_load_solver_stack_or_mutate_warnings():
             return orig_filterwarnings(*args, **kwargs)
 
         warnings.filterwarnings = spy
-        import momentum_engine
-        warnings.filterwarnings = orig_filterwarnings
 
-        assert "osqp" not in sys.modules
-        assert "scipy.sparse" not in sys.modules
+        first_imports = []
+        orig_import = builtins.__import__
+
+        def import_spy(name, *args, **kwargs):
+            if name in {"osqp", "numpy", "pandas"} and name not in first_imports:
+                first_imports.append(name)
+            return orig_import(name, *args, **kwargs)
+
+        builtins.__import__ = import_spy
+        try:
+            import momentum_engine
+        finally:
+            builtins.__import__ = orig_import
+            warnings.filterwarnings = orig_filterwarnings
+
+        assert first_imports[:1] == ["osqp"], first_imports
+        assert "momentum_optimizer" not in sys.modules
         assert "sklearn" not in sys.modules
         assert calls == []
         assert warnings.filters == before_filters
         assert "InstitutionalRiskEngine" not in vars(momentum_engine)
-        assert "osqp" not in vars(momentum_engine)
         """
     )
     env = os.environ.copy()

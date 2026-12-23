@@ -711,13 +711,18 @@ def _split_anchor_date(state: PortfolioState, sym: str) -> Optional[pd.Timestamp
     marker = state.dividend_ledger.get(
         f"split:{sym}", state.dividend_ledger.get(sym, "")
     )
-    marker_date = marker.split(":", 1)[0] if marker else ""
-    if not marker_date:
+    if not marker:
         return None
-    try:
-        return pd.Timestamp(marker_date.split("|")[0])
-    except (ValueError, TypeError):
-        return None
+    parsed_dates = []
+    for event_id in str(marker).split("|"):
+        marker_date = event_id.split(":", 1)[0]
+        if not marker_date:
+            continue
+        try:
+            parsed_dates.append(pd.Timestamp(marker_date))
+        except (ValueError, TypeError):
+            continue
+    return max(parsed_dates) if parsed_dates else None
 
 
 def _align_split_anchor(

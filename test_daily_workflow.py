@@ -720,6 +720,37 @@ def test_execute_rebalance_initializes_dividend_marker_on_new_position():
     assert state.dividend_ledger["ABC"].startswith("2025-01-15:")
 
 
+def test_detect_and_apply_splits_multi_event_marker_anchors_at_latest_date():
+    cfg = UltimateConfig(AUTO_ADJUST_PRICES=False)
+    state = PortfolioState(
+        shares={"ABC": 10},
+        entry_prices={"ABC": 1000.0},
+        last_known_prices={"ABC": 1000.0},
+        dividend_ledger={
+            "split:ABC": "2024-01-02:2.00000000|2024-01-03:2.00000000",
+        },
+        cash=0.0,
+    )
+    idx = pd.date_range("2024-01-01", periods=3)
+    market_data = {
+        "ABC.NS": pd.DataFrame(
+            {
+                "Close": [1000.0, 500.0, 250.0],
+                "Dividends": [0.0, 0.0, 0.0],
+                "Stock Splits": [0.0, 2.0, 2.0],
+            },
+            index=idx,
+        )
+    }
+
+    assert dw._split_anchor_date(state, "ABC") == pd.Timestamp("2024-01-03")
+    adjusted = dw.detect_and_apply_splits(state, market_data, cfg)
+
+    assert adjusted == []
+    assert state.shares["ABC"] == 10
+    assert state.entry_prices["ABC"] == 1000.0
+
+
 def test_detect_and_apply_splits_handles_tz_aware_split_index():
     cfg = UltimateConfig(AUTO_ADJUST_PRICES=False)
     state = PortfolioState(
