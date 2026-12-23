@@ -4,59 +4,6 @@ daily_workflow.py — Ultimate Momentum v11.48
 Interactive CLI for live scanning, status display, and backtesting.
 Features robust capital management, direct Screener.in web scraping,
 Dividend Sweeping, and Impact-Aligned Rebalancing.
-
-BUG FIXES (murder board):
-- FIX-MB-GATENAMES: Updated gate_counts log line in _run_scan to use renamed
-  keys "history_failed" / "adv_failed" / "knife_failed" (were "history_gated" /
-  "adv_gated" / "knife_gated"). The old names implied counts of symbols that
-  passed — the values are actually counts of symbols removed by each gate.
-  Log message updated to say "removed" instead of "selected" for clarity.
-- FIX-MB-FDLEAK: save_portfolio_state directory fsync on POSIX now uses
-  try/finally to guarantee the directory file descriptor is closed even when
-  os.fsync() raises (e.g. on a remounted read-only filesystem). Without the
-  finally block a raised exception left the fd open indefinitely.
-- FIX-MB-RESIDUALCASH: _run_scan was sizing residual-cash buys against pv_exec
-  computed BEFORE execute_rebalance ran sells. After sells cash is lower, so
-  the residual allocation could overshoot and drive state.cash negative after
-  slippage deduction. The residual allocation is now handled entirely inside
-  execute_rebalance (which already does multi-pass residual allocation on the
-  final post-sell cash balance) — the separate pre-call residual sizing block
-  that existed only in the scan path has been removed, making the live scan
-  path consistent with the backtest path.
-- FIX-MB2-EQUITYCAP: _run_scan unconditionally overwrote state.equity_hist_cap
-  and state.max_absent_periods with cfg defaults on every call, discarding any
-  user-persisted custom values. Now only applies the cfg default when the field
-  still holds its dataclass default value.
-- FIX-MB2-PAPERRISK: save_portfolio_state in PAPER_MODE now writes a thin
-  risk-metadata-only overlay file (portfolio_risk_{name}.json) so that
-  consecutive_failures, override_cooldown, decay_rounds and absent_periods
-  survive process restarts. load_portfolio_state merges this overlay back.
-  Without this fix a crash during a CVaR breach in paper mode would cause an
-  immediate unrestricted rebalance on the next run.
-- FIX-MB-H-04: _run_scan post-scan absent_periods loop now only runs when
-  execute_rebalance did NOT fire (rebalanced_this_scan=False). On rebalance
-  days execute_rebalance owns absent_periods accounting; the post-scan loop
-  was incrementing it a second time, halving the effective MAX_ABSENT_PERIODS
-  grace period and causing premature force-close of suspended stocks.
-- PROD-FIX-1: load_portfolio_state now logs CRITICAL and returns a safe
-  zero-position PortfolioState() when all state files are corrupted, rather
-  than raising RuntimeError and blocking restart.
-- PROD-FIX-3: _run_scan circuit breaker tracks consecutive empty-universe
-  scans and raises RuntimeError after EMPTY_UNIVERSE_HALT_AFTER (default 3)
-  consecutive failures, preventing silent full-cash drift during outages.
-- PROD-FIX-5: ScanContext injects a per-scan correlation_id into every log
-  record. DeadLetterTracker accumulates stale-price symbols and emits a
-  single structured report at flush() time. configure_logging() replaces
-  basicConfig with JsonFormatter for machine-parseable structured output.
-- FIX-WRITE-VERIFY: save_portfolio_state reads back and JSON-parses the
-  written file immediately after os.replace(), catching filesystem-level
-  corruption while backups and in-memory state are still intact.
-- FIX-STALE-PRICE: _run_scan suppresses the rebalance (not force-liquidations)
-  when any held symbol has price data older than 2 trading days, preventing
-  incorrect position sizing against stale prices during provider outages.
-- FIX-CB-PERSIST: _CONSECUTIVE_EMPTY_SCANS is now persisted to
-  data/circuit_breaker.json on every change and loaded at startup, so the
-  circuit breaker threshold survives process restarts during outages.
 """
 from __future__ import annotations
 
@@ -92,7 +39,7 @@ from momentum_engine import (
     Trade,
     RebalanceContext,
     run_rebalance_pipeline,
-    _build_sector_labels,
+    build_sector_labels,
 )
 from universe_manager import (
     fetch_nse_equity_universe,
@@ -123,7 +70,7 @@ PAPER_MODE = False
 DEFAULT_INITIAL_CAPITAL = float(PortfolioState().cash)
 
 
-# PROD-FIX-3: Circuit-breaker counter for consecutive scans that return an
+# Circuit-breaker counter for consecutive scans that return an
 # empty universe (provider outage / all symbols filtered).  Reset to zero on
 # any scan that yields at least one symbol.  When it hits
 # _EMPTY_UNIVERSE_HALT_AFTER the scan raises RuntimeError so the caller
@@ -163,22 +110,22 @@ class CircuitBreaker:
         lock_path = pathlib.Path(_CIRCUIT_BREAKER_LOCK_FILE)
         with self._lock:
             if not json_path.exists() and lock_path.exists():
-                logger.warning("circuit_breaker.lock found without JSON; treating count as 1")  # ARCH-FIX-10
+                logger.warning("circuit_breaker.lock found without JSON; treating count as 1")
                 self.count = 1
                 return
             try:
                 if json_path.exists():
                     self.count = int(json.loads(json_path.read_text(encoding="utf-8")).get("consecutive_empty", 0))
             except (json.JSONDecodeError, ValueError) as exc:
-                logger.error("Failed to parse circuit breaker state %s: %s", json_path, exc)  # ARCH-FIX-7
+                logger.error("Failed to parse circuit breaker state %s: %s", json_path, exc)
                 self.count = 1 if lock_path.exists() else 0
             except OSError as exc:
-                logger.warning("Failed to read circuit breaker state %s: %s", json_path, exc)  # ARCH-FIX-7
+                logger.warning("Failed to read circuit breaker state %s: %s", json_path, exc)
                 self.count = 1 if lock_path.exists() else 0
 
     def save(self, path: str) -> None:
         """Persist count to disk; log error on failure, write lock sentinel."""
-        with self._lock:  # ARCH-FIX-7
+        with self._lock:
             try:
                 os.makedirs("data", exist_ok=True)
                 snapshot = int(self.count)
@@ -195,7 +142,7 @@ class CircuitBreaker:
                 if pathlib.Path(_CIRCUIT_BREAKER_LOCK_FILE).exists():
                     pathlib.Path(_CIRCUIT_BREAKER_LOCK_FILE).unlink()
             except Exception as exc:
-                logger.error("Failed to persist circuit breaker count: %s", exc)  # ARCH-FIX-10
+                logger.error("Failed to persist circuit breaker count: %s", exc)
                 try:
                     pathlib.Path(_CIRCUIT_BREAKER_LOCK_FILE).touch()
                 except Exception:
@@ -438,7 +385,16 @@ class C:
 
 logger = logging.getLogger(__name__)
 _circuit_breaker = CircuitBreaker()
-_circuit_breaker.load(_CIRCUIT_BREAKER_FILE)  # ARCH-FIX-7
+_circuit_breaker_loaded = False
+
+
+def _get_circuit_breaker() -> CircuitBreaker:
+    """Return the shared circuit breaker, loading persisted state on first use."""
+    global _circuit_breaker_loaded
+    if not _circuit_breaker_loaded:
+        _circuit_breaker.load(_CIRCUIT_BREAKER_FILE)
+        _circuit_breaker_loaded = True
+    return _circuit_breaker
 
 _DEFAULT_SCREENER_URL = os.environ.get(
     "SCREENER_URL",
@@ -741,10 +697,106 @@ def _sweep_dividends(state: PortfolioState, sym: str, row: pd.DataFrame, cfg: Ul
             "DIVIDEND SWEEP: %s distributed ₹%.2f per share (x %d shares) on %s. Added to cash.",
             sym, div_val_float, shares_held, div_date_str
         )
+def _split_anchor_date(state: PortfolioState, sym: str) -> Optional[pd.Timestamp]:
+    """Return the lower-bound timestamp for splits that may still be applied."""
+    if state.last_rebalance_date:
+        try:
+            return pd.Timestamp(state.last_rebalance_date)
+        except (ValueError, TypeError):
+            pass
+
+    # Prefer split-specific markers (stored under 'split:sym') so we resume
+    # from the most recently applied split; fall back to the position entry
+    # marker (stored under 'sym') on first run.
+    marker = state.dividend_ledger.get(
+        f"split:{sym}", state.dividend_ledger.get(sym, "")
+    )
+    if not marker:
+        return None
+    parsed_dates = []
+    for event_id in str(marker).split("|"):
+        marker_date = event_id.split(":", 1)[0]
+        if not marker_date:
+            continue
+        try:
+            parsed_dates.append(pd.Timestamp(marker_date))
+        except (ValueError, TypeError):
+            continue
+    return max(parsed_dates) if parsed_dates else None
+
+
+def _align_split_anchor(
+    anchor: Optional[pd.Timestamp],
+    index: pd.Index,
+) -> Optional[pd.Timestamp]:
+    """Align an anchor timestamp to the timezone semantics of a split index."""
+    if anchor is None:
+        return None
+    aligned = anchor
+    index_tz = getattr(index, "tz", None)
+    if index_tz is not None:
+        if aligned.tzinfo is None:
+            aligned = aligned.tz_localize(index_tz)
+        else:
+            aligned = aligned.tz_convert(index_tz)
+    elif aligned.tzinfo is not None:
+        aligned = aligned.tz_localize(None)
+    return aligned
+
+
+def _positive_split_window(
+    split_series: pd.Series,
+    anchor: Optional[pd.Timestamp],
+) -> pd.Series:
+    """Return positive split events after the anchor (or all positive events)."""
+    positive_splits = split_series[split_series > 0].sort_index()
+    aligned_anchor = _align_split_anchor(anchor, split_series.index)
+    if aligned_anchor is not None:
+        positive_splits = positive_splits.loc[positive_splits.index > aligned_anchor]
+    return positive_splits
+
+
+def _applied_split_event_ids(raw_markers: object) -> set:
+    """Parse the persisted split marker payload into applied event IDs."""
+    if isinstance(raw_markers, str):
+        return {m for m in raw_markers.split("|") if m}
+    if isinstance(raw_markers, (list, tuple, set)):
+        return {str(v) for v in raw_markers if str(v)}
+    raw = str(raw_markers or "")
+    return {m for m in raw.split("|") if m}
+
+
+def _apply_split_ratio(
+    state: PortfolioState,
+    sym: str,
+    split_ratio: float,
+    current_price: float,
+    cfg: UltimateConfig,
+) -> Tuple[int, int, float, float]:
+    """Apply a split ratio to shares/entry and credit fractional-share cash."""
+    old_shares = state.shares[sym]
+    theoretical_new_shares = old_shares * split_ratio
+    new_shares = int(np.floor(theoretical_new_shares + 1e-12))
+    old_entry = state.entry_prices.get(sym, current_price * split_ratio)
+    new_entry = old_entry / split_ratio
+
+    fractional_new_shares = max(0.0, theoretical_new_shares - new_shares)
+    one_way_slip = (cfg.ROUND_TRIP_SLIPPAGE_BPS / 2) / 10_000.0
+    fractional_value = fractional_new_shares * current_price * max(0.0, 1.0 - one_way_slip)
+    state.cash = round(state.cash + fractional_value, 10)
+
+    state.shares[sym] = new_shares
+    state.entry_prices[sym] = round(new_entry, 4)
+    return old_shares, new_shares, old_entry, new_entry
+
+
 def detect_and_apply_splits(state: PortfolioState, market_data: dict, cfg: UltimateConfig) -> List[str]:
     """
     Detects splits and sweeps dividends to ensure cash ledger accuracy.
-    PHASE 9 FIX: Strictly prevents double-counting splits when AUTO_ADJUST_PRICES=True.
+
+    When AUTO_ADJUST_PRICES=True, historical prices are already split-adjusted
+    by the provider, so only explicit Stock Splits events after the anchor are
+    applied to share counts and recorded in the ledger to prevent double-counting.
     """
     adjusted: List[str] = []
 
@@ -762,96 +814,38 @@ def detect_and_apply_splits(state: PortfolioState, market_data: dict, cfg: Ultim
         if not np.isfinite(current_price) or current_price <= 0:
             continue
 
-        if getattr(cfg, "AUTO_ADJUST_PRICES", True):
-            # [PHASE 2 FIX] C-03: When AUTO_ADJUST_PRICES=True, yfinance
-            # already adjusts historical Close/Adj Close prices for splits.
-            # However, yfinance does NOT adjust our state.shares — that is
-            # the engine's responsibility.  The original `continue` here
-            # skipped ALL split logic, so any stock split would leave share
-            # counts un-adjusted while prices were halved, silently halving
-            # the portfolio value and potentially triggering CVaR cascades.
-            #
-            # Fix: use the explicit `Stock Splits` column (always present in
-            # yfinance data) to detect split events and adjust shares/entry
-            # accordingly.  Guard against double-application via the
-            # dividend_ledger marker keyed by date:ratio.
-            if COLUMN_STOCK_SPLITS in row.columns:
-                split_series = row[COLUMN_STOCK_SPLITS].fillna(0.0)
-                positive_splits = split_series[split_series > 0].sort_index()
+        has_split_column = COLUMN_STOCK_SPLITS in row.columns
+        split_start_date = _split_anchor_date(state, sym)
 
-                # FIX-SPLIT-FIRST-RUN-ADJ: apply the same temporal anchor logic
-                # used in the non-adjusted path to avoid over-applying historical
-                # splits on the first live scan.
-                split_start_date = None
-                if state.last_rebalance_date:
-                    try:
-                        split_start_date = pd.Timestamp(state.last_rebalance_date)
-                    except (ValueError, TypeError):
-                        split_start_date = None
-                if split_start_date is None:
-                    # Prefer split-specific markers (stored under 'split:sym') so we
-                    # resume from the most recently applied split; fall back to the
-                    # position entry marker (stored under 'sym') on first run.
-                    marker = state.dividend_ledger.get(f"split:{sym}", state.dividend_ledger.get(sym, ""))
-                    marker_date = marker.split(":", 1)[0] if marker else ""
-                    if marker_date:
-                        try:
-                            # Use first marker (earliest date) as the anchor
-                            split_start_date = pd.Timestamp(marker_date.split("|")[0])
-                        except (ValueError, TypeError):
-                            split_start_date = None
+        if getattr(cfg, "AUTO_ADJUST_PRICES", True):
+            # When AUTO_ADJUST_PRICES=True, yfinance already adjusts historical
+            # Close/Adj Close prices for splits, but not our state.shares. Use
+            # the explicit Stock Splits column to adjust shares/entry and guard
+            # against double-application via the 'split:sym' ledger marker.
+            if has_split_column:
+                split_series = row[COLUMN_STOCK_SPLITS].fillna(0.0)
+                positive_splits = _positive_split_window(split_series, split_start_date)
 
                 if not positive_splits.empty and sym in state.shares:
                     marker_key = f"split:{sym}"
-                    raw_markers = state.dividend_ledger.get(marker_key, "")
-                    if isinstance(raw_markers, str):
-                        applied_event_ids = {m for m in raw_markers.split("|") if m}
-                    elif isinstance(raw_markers, (list, tuple, set)):
-                        applied_event_ids = {str(v) for v in raw_markers if str(v)}
-                    else:
-                        raw = str(raw_markers or "")
-                        applied_event_ids = {m for m in raw.split("|") if m}
-
-                    aligned_split_start = split_start_date
-                    if aligned_split_start is not None:
-                        # Align timezones for comparison
-                        s_idx_tz = getattr(split_series.index, "tz", None)
-                        if s_idx_tz is not None:
-                            if aligned_split_start.tzinfo is None:
-                                aligned_split_start = aligned_split_start.tz_localize(s_idx_tz)
-                            else:
-                                aligned_split_start = aligned_split_start.tz_convert(s_idx_tz)
-                        elif aligned_split_start.tzinfo is not None:
-                            aligned_split_start = aligned_split_start.tz_localize(None)
+                    applied_event_ids = _applied_split_event_ids(
+                        state.dividend_ledger.get(marker_key, "")
+                    )
 
                     for split_date, split_val in positive_splits.items():
-                        # Temporal anchor check
-                        if aligned_split_start is not None and pd.Timestamp(split_date) <= aligned_split_start:
-                            continue
-
                         split_date_str = pd.Timestamp(split_date).strftime("%Y-%m-%d")
                         event_id = f"{split_date_str}:{split_val:.8f}"
                         if event_id in applied_event_ids:
                             continue  # already applied — skip
 
-                        old_shares = state.shares[sym]
-                        theoretical = old_shares * split_val
-                        new_shares = int(np.floor(theoretical + 1e-12))
-                        old_entry = state.entry_prices.get(sym, current_price * split_val)
-                        new_entry = old_entry / split_val
-
-                        fractional = max(0.0, theoretical - new_shares)
-                        one_way_slip = (cfg.ROUND_TRIP_SLIPPAGE_BPS / 2) / 10_000.0
-                        fractional_value = fractional * current_price * max(0.0, 1.0 - one_way_slip)
-                        state.cash = round(state.cash + fractional_value, 10)
-
+                        old_shares, new_shares, old_entry, new_entry = _apply_split_ratio(
+                            state, sym, split_val, current_price, cfg
+                        )
                         logger.warning(
                             "SPLIT DETECTED (adj-price mode): %s ratio=%.6f "
                             "shares %d→%d entry ₹%.2f→₹%.2f",
                             sym, split_val, old_shares, new_shares, old_entry, new_entry,
                         )
-                        state.shares[sym] = new_shares
-                        state.entry_prices[sym] = round(new_entry, 4)
                         applied_event_ids.add(event_id)
                         state.dividend_ledger[marker_key] = "|".join(sorted(applied_event_ids))
                         adjusted.append(sym)
@@ -860,80 +854,27 @@ def detect_and_apply_splits(state: PortfolioState, market_data: dict, cfg: Ultim
             continue
 
         split_ratio = 0.0
-        if COLUMN_STOCK_SPLITS in row.columns and not row[COLUMN_STOCK_SPLITS].empty:
+        if has_split_column and not row[COLUMN_STOCK_SPLITS].empty:
             split_series = row[COLUMN_STOCK_SPLITS].fillna(0.0)
-            split_start_date = None
-            if state.last_rebalance_date:
-                try:
-                    split_start_date = pd.Timestamp(state.last_rebalance_date)
-                except (ValueError, TypeError):
-                    split_start_date = None
+            # On the first live scan we must not compound every historical split
+            # in the provider payload onto today's share count. The anchor is
+            # last_rebalance_date, else the split/position marker, else no anchor
+            # (in which case all visible positive splits are compounded).
+            positive_splits = _positive_split_window(split_series, split_start_date)
+            if not positive_splits.empty:
+                split_ratio = float(np.prod(positive_splits.values))
 
-            # FIX-SPLIT-FIRST-RUN: on the first live scan we must not compound
-            # every historical split in the provider payload onto today's share
-            # count.  Prefer the position's entry marker (stored in
-            # dividend_ledger when the position is opened) as the lower bound.
-            # If no trustworthy anchor exists, conservatively consider only the
-            # latest explicit split signal rather than replaying the full series.
-            if split_start_date is None:
-                marker = state.dividend_ledger.get(sym, "")
-                marker_date = marker.split(":", 1)[0] if marker else ""
-                if marker_date:
-                    try:
-                        split_start_date = pd.Timestamp(marker_date)
-                    except (ValueError, TypeError):
-                        split_start_date = None
-
-            if split_start_date is not None:
-                split_index_tz = getattr(split_series.index, "tz", None)
-                if split_index_tz is not None:
-                    if split_start_date.tzinfo is None:
-                        split_start_date = split_start_date.tz_localize(split_index_tz)
-                    else:
-                        split_start_date = split_start_date.tz_convert(split_index_tz)
-                elif split_start_date.tzinfo is not None:
-                    split_start_date = split_start_date.tz_localize(None)
-
-                window = split_series.loc[split_series.index > split_start_date]
-            else:
-                # When no trustworthy anchor exists at all, prefer compounding the
-                # explicit split signals present in the payload rather than silently
-                # dropping earlier split events inside the visible window. This keeps
-                # manual/fixture states without last_rebalance_date or a position
-                # marker internally consistent when multiple splits appear.
-                #
-                # Residual risk: a truly anchor-free restored/manual state can still
-                # over-apply older historical splits because there is no reliable way
-                # to distinguish "pre-position" events from "post-position" events.
-                # Normal live positions should carry either last_rebalance_date or a
-                # dividend_ledger marker and therefore avoid this fallback path.
-                window = split_series[split_series > 0]
-
-            if not window.empty:
-                positive = window[window > 0]
-                if not positive.empty:
-                    split_ratio = float(np.prod(positive.values))
         if not np.isfinite(split_ratio) or split_ratio <= 0:
             state.last_known_prices[sym] = current_price
             continue
 
-        old_shares = state.shares[sym]
-        theoretical_new_shares = old_shares * split_ratio
-        new_shares = int(np.floor(theoretical_new_shares + 1e-12))
-        old_entry = state.entry_prices.get(sym, current_price * split_ratio)
-        new_entry = old_entry / split_ratio
-
-        fractional_new_shares = max(0.0, theoretical_new_shares - new_shares)
-        one_way_slip = (cfg.ROUND_TRIP_SLIPPAGE_BPS / 2) / 10_000.0
-        fractional_value = fractional_new_shares * current_price * max(0.0, 1.0 - one_way_slip)
-        state.cash = round(state.cash + fractional_value, 10)
-
+        old_shares, new_shares, old_entry, new_entry = _apply_split_ratio(
+            state, sym, split_ratio, current_price, cfg
+        )
         logger.warning(
             "SPLIT DETECTED: %s stock_splits=%.6f shares %d→%d entry_price ₹%.2f→₹%.2f",
             sym, split_ratio, old_shares, new_shares, old_entry, new_entry,
         )
-        state.shares[sym] = new_shares
-        state.entry_prices[sym] = round(new_entry, 4)
         state.last_known_prices[sym] = current_price
         adjusted.append(sym)
 
@@ -1164,7 +1105,7 @@ def load_portfolio_state(name: str) -> PortfolioState:
     """
     state_file = pathlib.Path(f"data/portfolio_state_{name}.json")
     risk_file = pathlib.Path(f"data/portfolio_risk_{name}.json")
-    # FIX-NEW-DW-03: backups list covers the primary file plus all BACKUP_GENERATIONS
+    # Backups list covers the primary file plus all BACKUP_GENERATIONS
     # rotation slots (bak.0 … bak.{BACKUP_GENERATIONS-1}).  All slots are tried in
     # order; only files that exist AND parse successfully are returned.  Files that
     # exist but fail JSON parsing are recorded in corrupted_paths — a RuntimeError
@@ -1189,7 +1130,7 @@ def load_portfolio_state(name: str) -> PortfolioState:
                 corrupted_paths.append(path)
 
     if corrupted_paths:
-        # PROD-FIX-1: Do NOT raise here. Refusing to start when all state files
+        # Do NOT raise here. Refusing to start when all state files
         # are corrupted (e.g. crash mid-write during a CVaR breach) forces manual
         # intervention before the system can run again. Instead, log at CRITICAL
         # and return a safe zero-position, full-cash state so the operator can
@@ -1221,12 +1162,522 @@ def load_portfolio_state(name: str) -> PortfolioState:
 
 # ─── Core scan logic ──────────────────────────────────────────────────────────
 
+def _build_close_series(
+    universe_symbols: List[str],
+    mkt_data: dict,
+    use_adjusted: bool,
+) -> Dict[str, pd.Series]:
+    """Build a map of bare symbols to close-price series.
+
+    Args:
+        universe_symbols (List[str]): Symbols to include in the output map.
+        mkt_data (dict): Downloaded market data keyed by NSE ticker.
+        use_adjusted (bool): Whether to prefer ``Adj Close`` when available.
+
+    Returns:
+        Dict[str, pd.Series]: Per-symbol close series keyed by bare symbol.
+    """
+    close_map: Dict[str, pd.Series] = {}
+    for sym in universe_symbols:
+        ns = to_ns(sym)
+        if ns not in mkt_data:
+            continue
+        col = "Adj Close" if use_adjusted and "Adj Close" in mkt_data[ns].columns else "Close"
+        close_map[to_bare(ns)] = mkt_data[ns][col]
+    return close_map
+
+
+def _initialise_scan_engine(state: PortfolioState, cfg: UltimateConfig) -> InstitutionalRiskEngine:
+    """Create the risk engine and apply config defaults to absent state fields."""
+    engine = InstitutionalRiskEngine(cfg)
+    if state.equity_hist_cap is None:
+        state.equity_hist_cap = cfg.EQUITY_HIST_CAP
+    if state.max_absent_periods is None:
+        state.max_absent_periods = cfg.MAX_ABSENT_PERIODS
+    return engine
+
+
+def _resolve_scan_session(state: PortfolioState, cfg: UltimateConfig) -> tuple:
+    """Resolve the scan session date and whether the cadence gate allows a rebalance."""
+    # Derive session_date from market timezone to avoid date flip mid-session
+    session_date = pd.Timestamp.now(tz=TIMEZONE_IST).normalize().tz_localize(None)
+    today = session_date  # Keep today for backward compatibility with other uses
+    next_due = _next_rebalance_due(state.last_rebalance_date, cfg.REBALANCE_FREQ)
+    rebalance_allowed = next_due is None or today >= next_due
+    if not rebalance_allowed:
+        logger.info(
+            "[Scan] Cadence gate active: last rebalance %s, next due %s (%s). Scan will mark-to-market only.",
+            state.last_rebalance_date,
+            next_due.strftime("%Y-%m-%d") if next_due else "None",
+            cfg.REBALANCE_FREQ,
+        )
+    return session_date, today, rebalance_allowed
+
+
+def _load_scan_market_data(
+    state: PortfolioState,
+    universe: List[str],
+    cfg: UltimateConfig,
+    label: str,
+    session_date: pd.Timestamp,
+) -> tuple:
+    """Fetch/cache OHLCV data for the universe, held symbols and benchmark indices."""
+    end_date = session_date.strftime("%Y-%m-%d")
+    start_date = (session_date - pd.Timedelta(days=400)).strftime("%Y-%m-%d")
+
+    held_syms = {to_ns(s) for s in state.shares.keys()}
+    all_syms = list({to_ns(t) for t in universe} | held_syms | {MARKET_INDEX_NSEI, MARKET_INDEX_CRSLDX})
+    _print_stage_status(
+        "Download",
+        0.35,
+        f"Fetching/caching OHLCV data ({start_date} → {end_date}) for {len(all_syms):,} instruments...",
+    )
+    market_data = load_or_fetch(all_syms, start_date, end_date, cfg=cfg)
+    _print_stage_status("Download", 1.0, f"Data ready. Starting iteration and signal analysis for {label}.")
+    _print_stage_status("Analysis", 0.10, "Normalizing market snapshots and benchmark regime inputs...")
+    return market_data, end_date
+
+
+def _select_benchmark_index_slice(market_data: dict):
+    """Return the benchmark series slice used for regime scoring, or None."""
+    idx_df = market_data.get(MARKET_INDEX_CRSLDX)
+    if idx_df is None or idx_df.empty:
+        idx_df = market_data.get(MARKET_INDEX_NSEI)
+    return idx_df.iloc[:-1] if idx_df is not None and not idx_df.empty else None
+
+
+def _apply_empty_universe_gate(
+    state: PortfolioState,
+    close_d: dict,
+    circuit_breaker: CircuitBreaker,
+) -> bool:
+    """Update the empty-universe circuit breaker.
+
+    Returns True when the scan must stop (no usable close data); raises when the
+    consecutive-empty threshold is reached.
+    """
+    if close_d:
+        circuit_breaker.reset()
+        circuit_breaker.save(_CIRCUIT_BREAKER_FILE)
+        return False
+
+    cb_count = circuit_breaker.increment()
+    circuit_breaker.save(_CIRCUIT_BREAKER_FILE)
+    logger.warning(
+        "[Scan] No data available for any universe symbol "
+        "(consecutive empty scans: %d / halt threshold: %d).",
+        cb_count, _EMPTY_UNIVERSE_HALT_AFTER,
+    )
+    if cb_count >= _EMPTY_UNIVERSE_HALT_AFTER:
+        raise RuntimeError(
+            f"[Scan] CIRCUIT BREAKER TRIPPED: {cb_count} consecutive "
+            f"scans returned an empty universe (threshold={_EMPTY_UNIVERSE_HALT_AFTER}). "
+            "Possible data provider outage or misconfigured universe.  "
+            "Halting to prevent unintended full-cash drift.  "
+            "Set EMPTY_UNIVERSE_HALT_AFTER env var to adjust threshold."
+        )
+    for held_sym in list(state.shares.keys()):
+        if held_sym not in close_d:
+            state.absent_periods[held_sym] = int(state.absent_periods.get(held_sym, 0)) + 1
+    return True
+
+
+def _select_active_close_frame(
+    close_d: dict,
+    end_date: str,
+    state: PortfolioState,
+    cfg: UltimateConfig,
+) -> Optional[tuple]:
+    """Assemble the close matrix, bound forward-fill, and select active symbols.
+
+    Returns None when no symbol has a recent valid close (after incrementing
+    absent periods for held symbols).
+    """
+    close = pd.DataFrame(close_d).sort_index()
+    # Fill after frame assembly so NaNs introduced by union-index alignment
+    # (e.g. mixed Friday/Saturday last bars across symbols) are forward-filled
+    # consistently for every column. Bound the fill to avoid carrying very old
+    # quotes too far forward (daily OHLCV cadence => 1 row/day).
+    max_stale_days = int(getattr(cfg, "MAX_PRICE_STALE_DAYS", 2))
+    limit_rows = max(1, max_stale_days)
+    close = close.ffill(axis=0, limit=limit_rows)
+    close = close.loc[close.index <= pd.Timestamp(end_date)]
+    latest_row = close.iloc[-1]
+    active = [
+        sym for sym, px in latest_row.items()
+        if np.isfinite(px) and float(px) > 0.0
+    ]
+    if not active:
+        logger.warning(
+            "[Scan] No symbols have a sufficiently recent valid close after bounded "
+            "forward-fill (MAX_PRICE_STALE_DAYS=%d).",
+            max_stale_days,
+        )
+        for held_sym in list(state.shares.keys()):
+            state.absent_periods[held_sym] = int(state.absent_periods.get(held_sym, 0)) + 1
+        return None
+    close = close.loc[:, active]
+    prices = close.iloc[-1].values.astype(float)
+    active_idx = {sym: i for i, sym in enumerate(active)}
+    return close, active, prices, active_idx, latest_row
+
+
+def _mark_stale_held_prices(
+    state: PortfolioState,
+    latest_row: pd.Series,
+    active_idx: Dict[str, int],
+    prices: np.ndarray,
+    dead_letter: DeadLetterTracker,
+) -> set:
+    """Replace stale/non-positive held prices with last-known values.
+
+    Also tracks held symbols with stale prices so the rebalance gate can
+    suppress non-forced rebalances during provider outages.
+    """
+    stale_held_syms: set = set()
+    for sym in state.shares:
+        if state.shares[sym] <= 0:
+            continue
+        # latest_row contains all symbols from scan_symbols (universe + held).
+        px = latest_row.get(sym, np.nan)
+        if not np.isfinite(px) or px <= 0:
+            lkp = state.last_known_prices.get(sym, 0.0)
+            # If it's in active_idx, update prices array with fallback
+            if sym in active_idx:
+                prices[active_idx[sym]] = float(lkp) if np.isfinite(lkp) and lkp > 0 else 0.0
+
+            # Accumulate stale-price symbols for the dead-letter report
+            dead_letter.add(
+                sym,
+                reason="stale_price" if (np.isfinite(lkp) and lkp > 0) else "no_price",
+                detail=f"last_known={lkp:.4f}" if np.isfinite(lkp) else "no_last_known",
+            )
+            stale_held_syms.add(sym)
+    return stale_held_syms
+
+
+def _compute_mtm_valuation(
+    state: PortfolioState,
+    prices: np.ndarray,
+    active_idx: Dict[str, int],
+    cfg: UltimateConfig,
+) -> tuple:
+    """Compute mark-to-market notional, portfolio value and initial gross exposure."""
+    mtm_notional = 0.0
+    for sym in state.shares:
+        if sym in active_idx:
+            px = prices[active_idx[sym]]
+            if np.isnan(px) or px <= 0:
+                px = float(state.last_known_prices.get(sym, 0.0))
+            mtm_notional += state.shares.get(sym, 0) * px
+    for absent_sym in state.shares:
+        if absent_sym not in active_idx:
+            fallback_px = state.last_known_prices.get(absent_sym, 0.0)
+            if fallback_px > 0:
+                absent_n = int(state.absent_periods.get(absent_sym, 0))
+                mtm_px = absent_symbol_effective_price(fallback_px, absent_n, cfg.MAX_ABSENT_PERIODS)
+                mtm_notional += state.shares[absent_sym] * mtm_px
+                logger.warning(
+                    "[Scan] Held symbol '%s' absent from current market data "
+                    "(possibly delisted/suspended). Absent %d/%d periods; "
+                    "last-known ₹%.2f haircut to ₹%.2f for PV. "
+                    "Force-close triggers at %d consecutive absent periods.",
+                    absent_sym,
+                    absent_n,
+                    cfg.MAX_ABSENT_PERIODS,
+                    fallback_px,
+                    mtm_px,
+                    cfg.MAX_ABSENT_PERIODS,
+                )
+    pv = mtm_notional + state.cash
+    initial_gross_exposure = mtm_notional / pv if pv > 0 else 1.0
+    return mtm_notional, pv, initial_gross_exposure
+
+
+def _evaluate_scan_risk(
+    state: PortfolioState,
+    market_data: dict,
+    idx_slice,
+    close: pd.DataFrame,
+    active: List[str],
+    prices: np.ndarray,
+    end_date: str,
+    cfg: UltimateConfig,
+    initial_gross_exposure: float,
+) -> tuple:
+    """Compute regime/log-return/ADV inputs and hard-CVaR breach state."""
+    today_ts = pd.Timestamp(end_date)
+    # Date-based T-1 exclusion handles pre-market/holiday boundaries better
+    # than positional .iloc[:-1], which could accidentally exclude T-2 if today is missing.
+    close_hist = close.loc[close.index < today_ts]
+    regime_score = compute_regime_score(idx_slice, cfg=cfg, universe_close_hist=close_hist)
+    log_rets = np.log1p(close_hist.pct_change(fill_method=None).clip(lower=-0.99)).replace([np.inf, -np.inf], np.nan)
+    adv_arr = compute_adv(market_data, active, cfg=cfg)
+    _print_stage_status("Analysis", 0.55, "Running momentum iterations, liquidity filters, and risk gates...")
+
+    state.update_exposure(
+        regime_score,
+        state.realised_cvar(cfg=cfg),
+        cfg,
+        gross_exposure=initial_gross_exposure,
+    )
+
+    # Pre-calculate book CVaR to allow hard-breach override of cadence and
+    # staleness gates. Forced liquidations must proceed even when data is stale
+    # or the rebalance clock hasn't ticked.
+    hard_cvar_breach = False
+    if state.shares:
+        book_cvar = compute_book_cvar(state, prices, active, log_rets, cfg)
+        hard_limit = cfg.CVAR_DAILY_LIMIT * getattr(cfg, "CVAR_HARD_BREACH_MULTIPLIER", 1.5)
+        if book_cvar > hard_limit:
+            hard_cvar_breach = True
+            logger.warning(
+                "[Scan] HARD CVAR BREACH DETECTED (%.4f > %.4f). Overriding rebalance gates for forced liquidation.",
+                book_cvar, hard_limit
+            )
+    return regime_score, close_hist, log_rets, adv_arr, hard_cvar_breach
+
+
+def _compute_prev_weights(
+    state: PortfolioState,
+    pv: float,
+    prices: np.ndarray,
+    active_idx: Dict[str, int],
+    cfg: UltimateConfig,
+) -> Dict[str, float]:
+    """Compute current market-value weights with absent-period haircuts."""
+    prev_weights: Dict[str, float] = {}
+    if pv <= 0:
+        return prev_weights
+    for sym, n in state.shares.items():
+        if n <= 0:
+            continue
+        raw_px = (
+            prices[active_idx[sym]]
+            if sym in active_idx
+            else state.last_known_prices.get(sym, 0.0)
+        )
+        absent_n = int(state.absent_periods.get(sym, 0))
+        if absent_n > 0:
+            px = float(absent_symbol_effective_price(float(raw_px), absent_n, cfg.MAX_ABSENT_PERIODS))
+        else:
+            px = float(raw_px)
+        if px > 0:
+            prev_weights[sym] = (n * px) / pv
+    return prev_weights
+
+
+def _build_first_day_mask(
+    close_hist: pd.DataFrame,
+    active: List[str],
+    today: pd.Timestamp,
+) -> Optional[np.ndarray]:
+    """Return a mask excluding first-day listings from target weights."""
+    # A symbol appearing in `active` but with no valid close in close_hist
+    # (all NaN or absent) has no history for signal generation and no usable
+    # open price, so zero its target weight to prevent erroneous entry.
+    first_day_mask: Optional[np.ndarray] = None
+    if not close_hist.empty and close_hist.shape[0] > 0:
+        active_hist = close_hist.reindex(columns=active)
+        first_day_flags = active_hist.isna().all(axis=0)
+        if first_day_flags.any():
+            first_day_syms = [s for s, v in first_day_flags.items() if v]
+            logger.warning(
+                "[Scan] Excluding %d first-day listing(s) from rebalance on %s: %s",
+                len(first_day_syms),
+                today.strftime("%Y-%m-%d"),
+                first_day_syms,
+            )
+            first_day_mask = first_day_flags.values.astype(bool)
+    return first_day_mask
+
+
+def _build_exec_prices(
+    active: List[str],
+    prices: np.ndarray,
+    market_data: dict,
+    end_date: str,
+) -> np.ndarray:
+    """Build open-preferred execution prices to match the backtest path."""
+    today_ts = pd.Timestamp(end_date)
+    exec_prices = prices.copy()
+    for idx, sym in enumerate(active):
+        ns = to_ns(sym)
+        df = market_data.get(ns)
+        if df is not None and "Open" in df.columns and today_ts in df.index:
+            open_px = float(df.loc[today_ts, "Open"])
+            if np.isfinite(open_px) and open_px > 0:
+                exec_prices[idx] = open_px
+    return exec_prices
+
+
+def _execute_scan_rebalance(
+    *,
+    state: PortfolioState,
+    name: str,
+    session_date: pd.Timestamp,
+    today: pd.Timestamp,
+    active: List[str],
+    active_idx: Dict[str, int],
+    prices: np.ndarray,
+    pv: float,
+    log_rets: pd.DataFrame,
+    adv_arr: np.ndarray,
+    regime_score: float,
+    initial_gross_exposure: float,
+    close_hist: pd.DataFrame,
+    market_data: dict,
+    end_date: str,
+    cfg: UltimateConfig,
+    engine: InstitutionalRiskEngine,
+) -> Optional[tuple]:
+    """Run the rebalance pipeline for a scan.
+
+    Returns None when today's rebalance was already committed or claimed;
+    otherwise returns (total_slippage, rebalanced_this_scan, trade_log).
+    """
+    pending = _load_pending_sentinel(name=name)
+    if pending and pending.get("date") == session_date.strftime("%Y-%m-%d"):
+        logger.warning("Rebalance already committed for today, skipping")
+        return None
+    token = str(uuid.uuid4())
+    if not _try_claim_pending_sentinel(name=name, token=token, date_str=session_date.strftime("%Y-%m-%d")):
+        logger.warning("Rebalance claim already exists for today, skipping")
+        return None
+    _write_pending_sentinel(name=name, token=token, date_str=today.strftime("%Y-%m-%d"))
+
+    sector_map = get_sector_map(active, cfg=cfg)
+    # Compute current market-value weights from shares * price / pv,
+    # applying absent-period haircuts for delisted/suspended symbols.
+    # This is more accurate than state.weights, which stores the last
+    # rebalance's target weights and drifts as prices move.
+    prev_weights = _compute_prev_weights(state, pv, prices, active_idx, cfg)
+    first_day_mask = _build_first_day_mask(close_hist, active, today)
+    exec_prices = _build_exec_prices(active, prices, market_data, end_date)
+
+    trade_log: List[Trade] = []
+    ctx = RebalanceContext(
+        active_symbols=active,
+        log_rets=log_rets,
+        valuation_prices=prices,
+        exec_prices=exec_prices,
+        pv=pv,
+        adv_vector=adv_arr,
+        prev_weights=prev_weights,
+        regime_score=regime_score,
+        trade_log=trade_log,
+        gross_exposure=initial_gross_exposure,
+        sector_labels=build_sector_labels(active, sector_map),
+        cfg=cfg,
+        state=state,
+        rebalance_date=pd.Timestamp.now(tz="UTC"),
+        engine=engine,
+        first_day_exclude_mask=first_day_mask,
+    )
+    result = run_rebalance_pipeline(ctx)
+    total_slippage = result.total_slippage
+    rebalanced_this_scan = False
+    if result.optimization_succeeded or result.applied_decay:
+        state.last_rebalance_date = today.strftime("%Y-%m-%d")
+        rebalanced_this_scan = True
+    return total_slippage, rebalanced_this_scan, trade_log
+
+
+def _record_scan_eod_and_log(
+    state: PortfolioState,
+    active: List[str],
+    active_idx: Dict[str, int],
+    prices: np.ndarray,
+    pv: float,
+    rebalanced_this_scan: bool,
+    regime_score: float,
+    cfg: UltimateConfig,
+    label: str,
+    total_slippage: float,
+) -> float:
+    """Record end-of-day marks, update absent periods on non-rebalance days, and log."""
+    _print_stage_status("Analysis", 0.85, "Applying rebalance decisions and updating portfolio marks...")
+
+    price_dict = {sym: prices[active_idx[sym]] for sym in active}
+    state.record_eod(price_dict)
+
+    # execute_rebalance already increments absent_periods for every held symbol
+    # not found in active_idx (and clears it for symbols present). Running the
+    # same loop after a rebalance double-increments and halves the effective
+    # MAX_ABSENT_PERIODS grace period. This post-scan loop only runs on
+    # mark-to-market-only days so absent positions are still tracked when no
+    # rebalance fires.
+    if not rebalanced_this_scan:
+        for held_sym in list(state.shares.keys()):
+            if held_sym not in active_idx:
+                state.absent_periods[held_sym] = int(state.absent_periods.get(held_sym, 0)) + 1
+            else:
+                state.absent_periods.pop(held_sym, None)
+
+    final_pv = state.equity_hist[-1] if state.equity_hist else pv
+
+    logger.info(
+        "%s%s%s | Regime: %.2f | CVaR: %.2f%% | Failures: %d | "
+        "Equity: %s₹%s%s | Slippage: %s₹%s%s",
+        C.BLU, label, C.RST,
+        regime_score,
+        state.realised_cvar(cfg=cfg) * 100,
+        state.consecutive_failures,
+        C.GRN, f"{final_pv:,.0f}", C.RST,
+        C.RED, f"{total_slippage:,.0f}", C.RST,
+    )
+    return final_pv
+
+
+def _print_scan_trade_summary(
+    state: PortfolioState,
+    trade_log: List[Trade],
+    prices: np.ndarray,
+    active_idx: Dict[str, int],
+    final_pv: float,
+    initial_cash: float,
+    initial_gross_exposure: float,
+    total_slippage: float,
+) -> None:
+    """Print the trade intent summary and execution action sheet."""
+    final_mtm = sum(state.shares.get(sym, 0) * prices[active_idx[sym]] for sym in state.shares if sym in active_idx)
+    final_gross_exposure = final_mtm / final_pv if final_pv > 0 else 0.0
+    net_cash_delta = state.cash - initial_cash
+
+    print(f"\n  {C.B_CYN}=== PHASE A: TRADE INTENT SUMMARY ==={C.RST}")
+    print(f"  {C.GRY}{'─' * 66}{C.RST}")
+    print(f"  {C.BLD}Gross Exp Before:{C.RST} {initial_gross_exposure:>7.1%}")
+    print(f"  {C.BLD}Gross Exp After: {C.RST} {final_gross_exposure:>7.1%}")
+    cash_color = C.B_GRN if net_cash_delta >= 0 else C.B_RED
+    print(f"  {C.BLD}Net Cash Delta:  {C.RST} {cash_color}₹{net_cash_delta:+,.0f}{C.RST}")
+    print(f"  {C.BLD}Total Slippage:  {C.RST} {C.RED}₹{total_slippage:,.0f}{C.RST}")
+
+    largest_trade = max(trade_log, key=lambda t: abs(t.delta_shares) * t.exec_price, default=None)
+    if largest_trade:
+        notional = abs(largest_trade.delta_shares) * largest_trade.exec_price
+        print(f"  {C.BLD}Largest Change:  {C.RST} {largest_trade.direction} {largest_trade.symbol} (₹{notional:,.0f})")
+
+    print(f"\n  {C.B_CYN}=== PHASE B: EXECUTION ACTION SHEET ==={C.RST}")
+    print(f"  {C.GRY}{'─' * 66}{C.RST}")
+
+    sorted_trades = sorted(trade_log, key=lambda t: state.weights.get(t.symbol, 0.0), reverse=True)
+
+    for t in sorted_trades:
+        action_color = C.B_GRN if t.direction == "BUY" else C.B_RED
+        target_weight = state.weights.get(t.symbol, 0.0)
+        print(
+            f"  {action_color}{t.direction:<4}{C.RST} | {C.BLD}{t.symbol:<12}{C.RST} | "
+            f"{abs(t.delta_shares):>6,d} shares @ ≈ ₹{t.exec_price:>9,.2f} | Tgt: {C.CYN}{target_weight:>5.1%}{C.RST}"
+        )
+    print(f"  {C.GRY}{'─' * 66}{C.RST}\n")
+
+
 def _run_scan(
     universe: List[str],
     state:    PortfolioState,
     label:    str,
     cfg_override: Optional[UltimateConfig] = None,
-    circuit_breaker: CircuitBreaker = _circuit_breaker,
+    circuit_breaker: Optional[CircuitBreaker] = None,
     name: str = "scan",
 ) -> tuple:
     """
@@ -1240,29 +1691,28 @@ def _run_scan(
         state (PortfolioState): Current portfolio state (modified in-place if rebalanced).
         label (str): Human-readable name for this scan (e.g. 'NSE 500').
         cfg_override (Optional[UltimateConfig]): Optional settings to bypass disk config.
-        circuit_breaker (CircuitBreaker): Safety tracker for empty-universe events.
+        circuit_breaker (Optional[CircuitBreaker]): Safety tracker for empty-universe
+            events; defaults to the shared lazily-loaded circuit breaker.
         name (str): Portfolio identifier for state/lock filenames.
 
     Returns:
         tuple: (modified_state, market_data_dict)
     """
+    if circuit_breaker is None:
+        circuit_breaker = _get_circuit_breaker()
+
     scan_started_at = time.perf_counter()
     _print_stage_status("Download", 0.05, f"Preparing {len(universe):,} symbols for {label}...")
 
-    # PROD-FIX-5: wrap the scan in a ScanContext so every log record emitted
-    # during this run carries a correlation_id field for log aggregator queries.
-    #
-    # FIX-SCAN-CTX-SAFETY: use the context manager protocol directly (with statement)
-    # instead of manual __enter__/__exit__ calls.  The previous manual approach had
-    # no try/finally guard, so any exception that escaped the scan body left the
-    # thread-local correlation_id set for the next scan and silently dropped all
-    # accumulated dead-letter symbols.  The `with` statement guarantees __exit__
-    # is called on every exit path, including exceptions.
+    # Wrap the scan in a ScanContext so every log record emitted during this run
+    # carries a correlation_id field for log aggregator queries. The `with`
+    # statement guarantees __exit__ runs on every exit path, including
+    # exceptions, so the thread-local correlation_id cannot leak between scans
+    # and the dead-letter tracker is always flushed.
     _dead_letter = DeadLetterTracker(threshold=10)
 
     def _scan_body(cfg: UltimateConfig) -> tuple:
-        """
-        Internal closure for the scan execution logic.
+        """Run the scan pipeline for a validated configuration.
 
         Args:
             cfg (UltimateConfig): Validated configuration to use for this run.
@@ -1270,412 +1720,131 @@ def _run_scan(
         Returns:
             tuple: (modified_state, market_data_dict)
         """
-        def _build_close_series(universe_symbols: list[str], mkt_data: dict, use_adjusted: bool) -> Dict[str, pd.Series]:
-            """Build a map of bare symbols to close-price series.
-
-            Args:
-                universe_symbols (list[str]): Symbols to include in the output map.
-                mkt_data (dict): Downloaded market data keyed by NSE ticker.
-                use_adjusted (bool): Whether to prefer ``Adj Close`` when available.
-
-            Returns:
-                Dict[str, pd.Series]: Per-symbol close series keyed by bare symbol.
-
-            Raises:
-                Exception: Propagates unexpected runtime or data access failures.
-            """
-            close_map: Dict[str, pd.Series] = {}
-            for sym in universe_symbols:
-                ns = to_ns(sym)
-                if ns not in mkt_data:
-                    continue
-                col = "Adj Close" if use_adjusted and "Adj Close" in mkt_data[ns].columns else "Close"
-                close_map[to_bare(ns)] = mkt_data[ns][col]
-            return close_map
-
-        engine = InstitutionalRiskEngine(cfg)
-        # FIX-MB2-EQUITYCAP: apply cfg defaults only when these fields were absent
-        # in persisted state (represented as None by PortfolioState.from_dict).
-        # Explicit persisted values (including 500/12) must be preserved.
-        if state.equity_hist_cap is None:
-            state.equity_hist_cap = cfg.EQUITY_HIST_CAP
-        if state.max_absent_periods is None:
-            state.max_absent_periods = cfg.MAX_ABSENT_PERIODS
-
-        # Derive session_date from market timezone to avoid date flip mid-session
-        session_date = pd.Timestamp.now(tz=TIMEZONE_IST).normalize().tz_localize(None)
-        today = session_date  # Keep today for backward compatibility with other uses
-        next_due = _next_rebalance_due(state.last_rebalance_date, cfg.REBALANCE_FREQ)
-        rebalance_allowed = next_due is None or today >= next_due
-        if not rebalance_allowed:
-            logger.info(
-                "[Scan] Cadence gate active: last rebalance %s, next due %s (%s). Scan will mark-to-market only.",
-                state.last_rebalance_date,
-                next_due.strftime("%Y-%m-%d") if next_due else "None",
-                cfg.REBALANCE_FREQ,
-            )
-
-        end_date   = session_date.strftime("%Y-%m-%d")
-        start_date = (session_date - pd.Timedelta(days=400)).strftime("%Y-%m-%d")
-
-        held_syms  = {to_ns(s) for s in state.shares.keys()}
-        all_syms   = list({to_ns(t) for t in universe} | held_syms | {MARKET_INDEX_NSEI, MARKET_INDEX_CRSLDX})
-        _print_stage_status(
-            "Download",
-            0.35,
-            f"Fetching/caching OHLCV data ({start_date} → {end_date}) for {len(all_syms):,} instruments...",
+        engine = _initialise_scan_engine(state, cfg)
+        session_date, today, rebalance_allowed = _resolve_scan_session(state, cfg)
+        market_data, end_date = _load_scan_market_data(
+            state, universe, cfg, label, session_date
         )
-        market_data = load_or_fetch(all_syms, start_date, end_date, cfg=cfg)
-        _print_stage_status("Download", 1.0, f"Data ready. Starting iteration and signal analysis for {label}.")
-        _print_stage_status("Analysis", 0.10, "Normalizing market snapshots and benchmark regime inputs...")
-
-        idx_df = market_data.get(MARKET_INDEX_CRSLDX)
-        if idx_df is None or idx_df.empty:
-            idx_df = market_data.get(MARKET_INDEX_NSEI)
-
-        idx_slice    = idx_df.iloc[:-1] if idx_df is not None and not idx_df.empty else None
+        idx_slice = _select_benchmark_index_slice(market_data)
 
         split_syms = detect_and_apply_splits(state, market_data, cfg)
         if split_syms:
             logger.warning("[Scan] Applied split adjustments for: %s", split_syms)
 
         use_adj = getattr(cfg, "AUTO_ADJUST_PRICES", True)
-
         scan_symbols = list(dict.fromkeys([*universe, *state.shares.keys()]))
         close_d = _build_close_series(scan_symbols, market_data, use_adj)
+        if _apply_empty_universe_gate(state, close_d, circuit_breaker):
+            return state, market_data
 
-        if not close_d:
-            # PROD-FIX-3: Circuit breaker — count consecutive empty-universe scans.
-            cb_count = circuit_breaker.increment()  # ARCH-FIX-7
-            circuit_breaker.save(_CIRCUIT_BREAKER_FILE)  # ARCH-FIX-7
-            logger.warning(
-                "[Scan] No data available for any universe symbol "
-                "(consecutive empty scans: %d / halt threshold: %d).",
-                cb_count, _EMPTY_UNIVERSE_HALT_AFTER,
-            )
-            if cb_count >= _EMPTY_UNIVERSE_HALT_AFTER:
-                raise RuntimeError(
-                    f"[Scan] CIRCUIT BREAKER TRIPPED: {cb_count} consecutive "
-                    f"scans returned an empty universe (threshold={_EMPTY_UNIVERSE_HALT_AFTER}). "
-                    "Possible data provider outage or misconfigured universe.  "
-                    "Halting to prevent unintended full-cash drift.  "
-                    "Set EMPTY_UNIVERSE_HALT_AFTER env var to adjust threshold."
-                )
-            for held_sym in list(state.shares.keys()):
-                if held_sym not in close_d:
-                    state.absent_periods[held_sym] = int(state.absent_periods.get(held_sym, 0)) + 1
-            return state, market_data
-    
-        # PROD-FIX-3: Reset empty-universe circuit breaker — we have data.
-        circuit_breaker.reset()  # ARCH-FIX-7
-        circuit_breaker.save(_CIRCUIT_BREAKER_FILE)  # ARCH-FIX-7
-    
         _print_stage_status("Analysis", 0.35, f"Built close-price matrix for {len(close_d):,} active symbols.")
-    
-        close    = pd.DataFrame(close_d).sort_index()
-        # BUG-FIX-WEEKEND-ALIGN: fill *after* frame assembly so NaNs introduced by
-        # union-index alignment (e.g. mixed Friday/Saturday last bars across symbols)
-        # are forward-filled consistently for every column.
-        # Bound forward fill to avoid carrying very old quotes too far forward.
-        # Convert stale-day allowance to row-count (daily OHLCV cadence => 1 row/day).
-        # CC-01: Now that MAX_PRICE_STALE_DAYS is structurally defined in
-        # UltimateConfig, we can simplify this without fearing AttributeError.
-        max_stale_days = int(getattr(cfg, "MAX_PRICE_STALE_DAYS", 2))
-        limit_rows = max(1, max_stale_days)
-        close    = close.ffill(axis=0, limit=limit_rows)
-        close    = close.loc[close.index <= pd.Timestamp(end_date)]
-        latest_row = close.iloc[-1]
-        active = [
-            sym for sym, px in latest_row.items()
-            if np.isfinite(px) and float(px) > 0.0
-        ]
-        if not active:
-            logger.warning(
-                "[Scan] No symbols have a sufficiently recent valid close after bounded "
-                "forward-fill (MAX_PRICE_STALE_DAYS=%d).",
-                max_stale_days,
-            )
-            for held_sym in list(state.shares.keys()):
-                state.absent_periods[held_sym] = int(state.absent_periods.get(held_sym, 0)) + 1
+        selection = _select_active_close_frame(close_d, end_date, state, cfg)
+        if selection is None:
             return state, market_data
-        close = close.loc[:, active]
-        prices   = close.iloc[-1].values.astype(float)
-        active_idx = {sym: i for i, sym in enumerate(active)}
-    
-        # FIX-NEW-DW-02: replace NaN or non-positive prices with last_known_prices
-        # before any downstream computation (compute_book_cvar, execute_rebalance,
-        # record_eod).  compute_book_cvar does not guard against NaN in its prices
-        # argument — a NaN propagates into notional → pv → weights → CVaR, producing
-        # an incorrect (often zero) CVaR that suppresses the risk gate.
-        # FIX-STALE-PRICE: also track which held symbols have stale prices so the
-        # rebalance gate can suppress non-forced rebalances when held positions have
-        # no valid current price data (e.g. provider outage).
-        _stale_held_syms: set[str] = set()
-        for _sym in state.shares:
-            if state.shares[_sym] <= 0:
-                continue
-            # Check if this held symbol is finite in the latest row.
-            # latest_row contains all symbols from scan_symbols (universe + held).
-            _px = latest_row.get(_sym, np.nan)
-            if not np.isfinite(_px) or _px <= 0:
-                _lkp = state.last_known_prices.get(_sym, 0.0)
-                # If it's in active_idx, update prices array with fallback
-                if _sym in active_idx:
-                    prices[active_idx[_sym]] = float(_lkp) if np.isfinite(_lkp) and _lkp > 0 else 0.0
-                
-                # PROD-FIX-5: accumulate stale-price symbols for dead-letter report
-                _dead_letter.add(
-                    _sym,
-                    reason="stale_price" if (np.isfinite(_lkp) and _lkp > 0) else "no_price",
-                    detail=f"last_known={_lkp:.4f}" if np.isfinite(_lkp) else "no_last_known",
-                )
-                _stale_held_syms.add(_sym)
-    
-        mtm_notional = 0.0
-        for sym in state.shares:
-            if sym in active_idx:
-                px = prices[active_idx[sym]]
-                if np.isnan(px) or px <= 0:
-                    px = float(state.last_known_prices.get(sym, 0.0))
-                mtm_notional += state.shares.get(sym, 0) * px
-        for _absent_sym in state.shares:
-            if _absent_sym not in active_idx:
-                _fallback_px = state.last_known_prices.get(_absent_sym, 0.0)
-                if _fallback_px > 0:
-                    _absent_n = int(state.absent_periods.get(_absent_sym, 0))
-                    _mtm_px = absent_symbol_effective_price(_fallback_px, _absent_n, cfg.MAX_ABSENT_PERIODS)
-                    mtm_notional += state.shares[_absent_sym] * _mtm_px
-                    logger.warning(
-                        "[Scan] Held symbol '%s' absent from current market data "
-                        "(possibly delisted/suspended). Absent %d/%d periods; "
-                        "last-known ₹%.2f haircut to ₹%.2f for PV. "
-                        "Force-close triggers at %d consecutive absent periods.",
-                        _absent_sym,
-                        _absent_n,
-                        cfg.MAX_ABSENT_PERIODS,
-                        _fallback_px,
-                        _mtm_px,
-                        cfg.MAX_ABSENT_PERIODS,
-                    )
-        pv = mtm_notional + state.cash
+        close, active, prices, active_idx, latest_row = selection
+
+        stale_held_syms = _mark_stale_held_prices(
+            state, latest_row, active_idx, prices, _dead_letter
+        )
+        _, pv, initial_gross_exposure = _compute_mtm_valuation(
+            state, prices, active_idx, cfg
+        )
         initial_cash = state.cash
-        initial_gross_exposure = mtm_notional / pv if pv > 0 else 1.0
-    
-        today_ts = pd.Timestamp(end_date)
-        # DW-03: Date-based T-1 exclusion handles pre-market/holiday boundaries better
-        # than positional .iloc[:-1], which could accidentally exclude T-2 if today is missing.
-        close_hist = close.loc[close.index < today_ts]
-        regime_score = compute_regime_score(idx_slice, cfg=cfg, universe_close_hist=close_hist)
-        log_rets      = np.log1p(close_hist.pct_change(fill_method=None).clip(lower=-0.99)).replace([np.inf, -np.inf], np.nan)
-        adv_arr       = compute_adv(market_data, active, cfg=cfg)
-        _print_stage_status("Analysis", 0.55, "Running momentum iterations, liquidity filters, and risk gates...")
-    
-        state.update_exposure(
+        (
             regime_score,
-            state.realised_cvar(cfg=cfg),
+            close_hist,
+            log_rets,
+            adv_arr,
+            hard_cvar_breach,
+        ) = _evaluate_scan_risk(
+            state,
+            market_data,
+            idx_slice,
+            close,
+            active,
+            prices,
+            end_date,
             cfg,
-            gross_exposure=initial_gross_exposure,
+            initial_gross_exposure,
         )
 
-        # ARCH-FIX-8: Pre-calculate book CVaR to allow hard-breach override of
-        # cadence and staleness gates. Forced liquidations must proceed even when
-        # data is stale or the rebalance clock hasn't ticked.
-        hard_cvar_breach = False
-        if state.shares:
-            _book_cvar = compute_book_cvar(state, prices, active, log_rets, cfg)
-            _hard_limit = cfg.CVAR_DAILY_LIMIT * getattr(cfg, "CVAR_HARD_BREACH_MULTIPLIER", 1.5)
-            if _book_cvar > _hard_limit:
-                hard_cvar_breach = True
-                logger.warning(
-                    "[Scan] HARD CVAR BREACH DETECTED (%.4f > %.4f). Overriding rebalance gates for forced liquidation.",
-                    _book_cvar, _hard_limit
-                )
-
-        total_slippage       = 0.0
+        total_slippage = 0.0
         trade_log: List[Trade] = []
         rebalanced_this_scan = False
 
-        # FIX-STALE-PRICE: suppress non-forced rebalances when any held symbol has
-        # a stale price.  Trading against stale prices produces incorrect position
-        # sizing and may result in large unintended trades during provider outages.
-        # Forced liquidations (triggered inside run_rebalance_pipeline on a hard
-        # CVaR breach) are exempt — they proceed regardless of stale prices.
-        if _stale_held_syms and rebalance_allowed and not hard_cvar_breach:
+        # Suppress non-forced rebalances when any held symbol has a stale price:
+        # trading against stale prices produces incorrect sizing and may cause
+        # large unintended trades during provider outages. Forced liquidations
+        # (hard CVaR breach) are exempt.
+        if stale_held_syms and rebalance_allowed and not hard_cvar_breach:
             logger.warning(
                 "[Scan] Suppressing rebalance: %d held symbol(s) have stale price data: %s. "
                 "Rebalance skipped to prevent incorrect sizing. Will retry next scan.",
-                len(_stale_held_syms),
-                sorted(_stale_held_syms),
+                len(stale_held_syms),
+                sorted(stale_held_syms),
             )
             rebalance_allowed = False
 
         if rebalance_allowed or hard_cvar_breach:
-            pending = _load_pending_sentinel(name=name)
-            if pending and pending.get("date") == session_date.strftime("%Y-%m-%d"):
-                logger.warning("Rebalance already committed for today, skipping")
-                return state, market_data
-            token = str(uuid.uuid4())
-            if not _try_claim_pending_sentinel(name=name, token=token, date_str=session_date.strftime("%Y-%m-%d")):
-                logger.warning("Rebalance claim already exists for today, skipping")
-                return state, market_data
-            _write_pending_sentinel(name=name, token=token, date_str=today.strftime("%Y-%m-%d"))
-
-            sector_map = get_sector_map(active, cfg=cfg)
-            # Compute current market-value weights from shares * price / pv,
-            # applying absent-period haircuts for delisted/suspended symbols.
-            # This is more accurate than state.weights, which stores the last
-            # rebalance's target weights and drifts as prices move.
-            _prev_weights: Dict[str, float] = {}
-            if pv > 0:
-                for _sym, _n in state.shares.items():
-                    if _n <= 0:
-                        continue
-                    _raw_px = (
-                        prices[active_idx[_sym]]
-                        if _sym in active_idx
-                        else state.last_known_prices.get(_sym, 0.0)
-                    )
-                    _absent_n = int(state.absent_periods.get(_sym, 0))
-                    if _absent_n > 0:
-                        _px = float(absent_symbol_effective_price(float(_raw_px), _absent_n, cfg.MAX_ABSENT_PERIODS))
-                    else:
-                        _px = float(_raw_px)
-                    if _px > 0:
-                        _prev_weights[_sym] = (_n * _px) / pv
-
-            # FIX-DW-FIRSTDAY: skip newly listed symbols on their first rebalance.
-            # A symbol appearing in `active` but with no valid close in close_hist
-            # (all NaN or absent) has no history for signal generation and no usable
-            # open price, so we zero its target weight to prevent erroneous entry.
-            _first_day_mask: Optional[np.ndarray] = None
-            if not close_hist.empty and close_hist.shape[0] > 0:
-                _active_hist = close_hist.reindex(columns=active)
-                _first_day_flags = _active_hist.isna().all(axis=0)
-                if _first_day_flags.any():
-                    _first_day_syms = [s for s, v in _first_day_flags.items() if v]
-                    logger.warning(
-                        "[Scan] Excluding %d first-day listing(s) from rebalance on %s: %s",
-                        len(_first_day_syms),
-                        today.strftime("%Y-%m-%d"),
-                        _first_day_syms,
-                    )
-                    _first_day_mask = _first_day_flags.values.astype(bool)
-
-            # Build open-preferred execution prices to match the backtest path.
-            # When today's open price is available and valid, prefer it over close
-            # for execution modelling.  Falls back to close when open is absent
-            # (pre-market run, holiday, or missing data).
-            _today_ts = pd.Timestamp(end_date)
-            exec_prices = prices.copy()
-            for _ei, _esym in enumerate(active):
-                _ens = to_ns(_esym)
-                _edf = market_data.get(_ens)
-                if _edf is not None and "Open" in _edf.columns and _today_ts in _edf.index:
-                    _open_px = float(_edf.loc[_today_ts, "Open"])
-                    if np.isfinite(_open_px) and _open_px > 0:
-                        exec_prices[_ei] = _open_px
-
-            ctx = RebalanceContext(
-                active_symbols=active,
-                log_rets=log_rets,
-                valuation_prices=prices,
-                exec_prices=exec_prices,
-                pv=pv,
-                adv_vector=adv_arr,
-                prev_weights=_prev_weights,
-                regime_score=regime_score,
-                trade_log=trade_log,
-                gross_exposure=initial_gross_exposure,
-                sector_labels=_build_sector_labels(active, sector_map),
-                cfg=cfg,
+            rebalance_result = _execute_scan_rebalance(
                 state=state,
-                rebalance_date=pd.Timestamp.now(tz="UTC"),
+                name=name,
+                session_date=session_date,
+                today=today,
+                active=active,
+                active_idx=active_idx,
+                prices=prices,
+                pv=pv,
+                log_rets=log_rets,
+                adv_arr=adv_arr,
+                regime_score=regime_score,
+                initial_gross_exposure=initial_gross_exposure,
+                close_hist=close_hist,
+                market_data=market_data,
+                end_date=end_date,
+                cfg=cfg,
                 engine=engine,
-                first_day_exclude_mask=_first_day_mask,
             )
-            result = run_rebalance_pipeline(ctx)
-            total_slippage = result.total_slippage
-            if result.optimization_succeeded or result.applied_decay:
-                state.last_rebalance_date = today.strftime("%Y-%m-%d")
-                rebalanced_this_scan = True
+            if rebalance_result is None:
+                return state, market_data
+            total_slippage, rebalanced_this_scan, trade_log = rebalance_result
 
-        _print_stage_status("Analysis", 0.85, "Applying rebalance decisions and updating portfolio marks...")
-    
-        price_dict = {sym: prices[active_idx[sym]] for sym in active}
-        state.record_eod(price_dict)
-    
-        # FIX-MB-H-04: execute_rebalance already increments absent_periods for
-        # every held symbol not found in active_idx (and clears it for symbols
-        # that ARE present).  Running the same loop here after a rebalance causes
-        # a double-increment, halving the effective MAX_ABSENT_PERIODS grace period.
-        #
-        # Rule: absent_periods accounting belongs exclusively to execute_rebalance
-        # on rebalance days.  This post-scan loop only runs on mark-to-market-only
-        # days (cadence gate blocked the rebalance) so that absent positions are
-        # still tracked even when no rebalance fires.
-        if not rebalanced_this_scan:
-            for held_sym in list(state.shares.keys()):
-                if held_sym not in active_idx:
-                    state.absent_periods[held_sym] = int(state.absent_periods.get(held_sym, 0)) + 1
-                else:
-                    state.absent_periods.pop(held_sym, None)
-    
-        final_pv = state.equity_hist[-1] if state.equity_hist else pv
-    
-        logger.info(
-            "%s%s%s | Regime: %.2f | CVaR: %.2f%% | Failures: %d | "
-            "Equity: %s₹%s%s | Slippage: %s₹%s%s",
-            C.BLU, label, C.RST,
+        final_pv = _record_scan_eod_and_log(
+            state,
+            active,
+            active_idx,
+            prices,
+            pv,
+            rebalanced_this_scan,
             regime_score,
-            state.realised_cvar(cfg=cfg) * 100,
-            state.consecutive_failures,
-            C.GRN, f"{final_pv:,.0f}", C.RST,
-            C.RED, f"{total_slippage:,.0f}", C.RST,
+            cfg,
+            label,
+            total_slippage,
         )
-    
+
         elapsed = time.perf_counter() - scan_started_at
         _print_stage_status("Analysis", 1.0, f"{label} completed in {elapsed:.1f}s.")
-    
+
         if trade_log:
-            final_mtm = sum(state.shares.get(sym, 0) * prices[active_idx[sym]] for sym in state.shares if sym in active_idx)
-            final_gross_exposure = final_mtm / final_pv if final_pv > 0 else 0.0
-            net_cash_delta = state.cash - initial_cash
-    
-            print(f"\n  {C.B_CYN}=== PHASE A: TRADE INTENT SUMMARY ==={C.RST}")
-            print(f"  {C.GRY}{'─' * 66}{C.RST}")
-            print(f"  {C.BLD}Gross Exp Before:{C.RST} {initial_gross_exposure:>7.1%}")
-            print(f"  {C.BLD}Gross Exp After: {C.RST} {final_gross_exposure:>7.1%}")
-            cash_color = C.B_GRN if net_cash_delta >= 0 else C.B_RED
-            print(f"  {C.BLD}Net Cash Delta:  {C.RST} {cash_color}₹{net_cash_delta:+,.0f}{C.RST}")
-            print(f"  {C.BLD}Total Slippage:  {C.RST} {C.RED}₹{total_slippage:,.0f}{C.RST}")
-    
-            largest_trade = max(trade_log, key=lambda t: abs(t.delta_shares) * t.exec_price, default=None)
-            if largest_trade:
-                notional = abs(largest_trade.delta_shares) * largest_trade.exec_price
-                print(f"  {C.BLD}Largest Change:  {C.RST} {largest_trade.direction} {largest_trade.symbol} (₹{notional:,.0f})")
-    
-            print(f"\n  {C.B_CYN}=== PHASE B: EXECUTION ACTION SHEET ==={C.RST}")
-            print(f"  {C.GRY}{'─' * 66}{C.RST}")
-    
-            sorted_trades = sorted(trade_log, key=lambda t: state.weights.get(t.symbol, 0.0), reverse=True)
-    
-            for t in sorted_trades:
-                action_color = C.B_GRN if t.direction == "BUY" else C.B_RED
-                target_weight = state.weights.get(t.symbol, 0.0)
-                print(
-                    f"  {action_color}{t.direction:<4}{C.RST} | {C.BLD}{t.symbol:<12}{C.RST} | "
-                    f"{abs(t.delta_shares):>6,d} shares @ ≈ ₹{t.exec_price:>9,.2f} | Tgt: {C.CYN}{target_weight:>5.1%}{C.RST}"
-                )
-            print(f"  {C.GRY}{'─' * 66}{C.RST}\n")
-    
+            _print_scan_trade_summary(
+                state,
+                trade_log,
+                prices,
+                active_idx,
+                final_pv,
+                initial_cash,
+                initial_gross_exposure,
+                total_slippage,
+            )
+
         return state, market_data
-    
+
     with ScanContext(label=label):
         cfg = cfg_override if cfg_override else load_optimized_config()
         try:
             return _scan_body(cfg)
         finally:
-            # PROD-FIX-5: flush the tracker while the scan correlation_id is still active.
+            # Flush the tracker while the scan correlation_id is still active.
             _dead_letter.flush()
 
 
@@ -2224,9 +2393,6 @@ def main_menu() -> None:
     while True:
         _render_main_menu(states)
         choice = _prompt_menu_choice(f"\n  {C.CYN}Choice: {C.RST}", ["1", "2", "3", "4", "5", "6", "7", "q"])
-        if not choice:
-            continue
-
         if choice == "q":
             print(f"  {C.GRY}Goodbye!{C.RST}\n")
             break
@@ -2277,7 +2443,7 @@ if __name__ == "__main__":
 
     os.makedirs("logs", exist_ok=True)
 
-    # PROD-FIX-5: use structured JSON logging in production.
+    # Use structured JSON logging in production.
     # Pass json_stdout=False to keep human-readable output in dev.
     _use_json = os.environ.get("LOG_JSON", "1").strip().lower() not in ("0", "false", "no")
     configure_logging(

@@ -315,7 +315,6 @@ class TestSignals:
         assert np.isfinite(adv[0])
         assert adv[0] > 0
 
-
     @staticmethod
     def test_compute_adv_empty_input():
         """Test compute_adv with an empty DataFrame."""
@@ -340,7 +339,7 @@ class TestSignals:
     @staticmethod
     def test_compute_adv_incorrect_data_type_raises_attribute_error():
         """Test compute_adv raises AttributeError for non-DataFrame input."""
-        market_data_dict = {"TEST_SYM.NS": [1, 2, 3]} # This is not a DataFrame
+        market_data_dict = {"TEST_SYM.NS": [1, 2, 3]}  # This is not a DataFrame
         active_symbols = ["TEST_SYM"]
         cfg = UltimateConfig(ADV_LOOKBACK=3)
         with pytest.raises(AttributeError): 
@@ -430,7 +429,7 @@ class TestComputeADV:
                 index=idx,
             )
         }
-        target_date = idx[9].strftime("%Y-%m-%d") # 10th day
+        target_date = idx[9].strftime("%Y-%m-%d")  # 10th day
         adv = compute_adv(market_data, ["ABC"], cfg=UltimateConfig(ADV_LOOKBACK=10), target_date=target_date)
         # Mean of volumes from 1 to 10
         expected_volume_mean = np.mean(list(range(1, 11)))
@@ -597,6 +596,112 @@ class TestSignalsCoverage:
         assert 0 not in sel
 
 
+def test_compute_adv_does_not_import_momentum_engine():
+    import os
+    import subprocess
+    from pathlib import Path
+    import sys
+    import textwrap
+
+    repo_root = Path(__file__).resolve().parent
+    code = textwrap.dedent(
+        """
+        import osqp_preimport  # noqa: F401
+        import sys
+        import numpy as np
+        import pandas as pd
+        import signals
+
+        idx = pd.date_range("2024-01-01", periods=30, freq="B")
+        market_data = {
+            "AAA.NS": pd.DataFrame(
+                {"Close": np.full(30, 100.0), "Volume": np.full(30, 1e6)},
+                index=idx,
+            )
+        }
+        adv = signals.compute_adv(market_data, ["AAA"])
+        assert adv.shape == (1,)
+        assert adv[0] > 0
+        assert "momentum_engine" not in sys.modules
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
 if __name__ == '__main__':
     import sys
     sys.exit(pytest.main([__file__, '-v']))
+
+
+def test_generate_signals_precomputed_ewm_matches_full_history_reference():
+    """F-059: precomputed full-run EWM rows equal per-call full-history EWM."""
+    rng = np.random.default_rng(7)
+    n_days = 180
+    cols = ["AAA", "BBB", "CCC", "DDD"]
+    dates = pd.date_range("2020-01-02", periods=n_days, freq="B")
+    log_rets = pd.DataFrame(
+        rng.normal(0.0, 0.01, size=(n_days, len(cols))),
+        index=dates,
+        columns=cols,
+    )
+    log_rets.iloc[20:25, 0] = np.nan
+    log_rets.iloc[70:75, 2] = np.nan
+    log_rets.iloc[-5:, 1] = np.nan
+    adv = np.ones(len(cols)) * 1e6
+    prev_weights = {"AAA": 0.2, "CCC": 0.1}
+
+    for lag in (0, 5, 21):
+        cfg = UltimateConfig(
+            HISTORY_GATE=60,
+            KNIFE_WINDOW=20,
+            SIGNAL_LAG_DAYS=lag,
+            MAX_POSITIONS=2,
+        )
+        ref_raw, ref_adj, ref_sel, ref_counts = generate_signals(
+            log_rets, adv, cfg, prev_weights=prev_weights
+        )
+
+        fast_all = log_rets.ewm(halflife=cfg.HALFLIFE_FAST).mean()
+        slow_all = log_rets.ewm(halflife=cfg.HALFLIFE_SLOW).mean()
+        signal_last_row = n_days - 1 - lag
+        bounded = log_rets.tail(lag + 126)
+        got_raw, got_adj, got_sel, got_counts = generate_signals(
+            bounded,
+            adv,
+            cfg,
+            prev_weights=prev_weights,
+            precomputed_fast_ema=fast_all.iloc[signal_last_row].values,
+            precomputed_slow_ema=slow_all.iloc[signal_last_row].values,
+        )
+
+        np.testing.assert_allclose(got_raw, ref_raw, rtol=0, atol=1e-14, equal_nan=True)
+        np.testing.assert_allclose(got_adj, ref_adj, rtol=0, atol=1e-14, equal_nan=True)
+        assert got_sel == ref_sel
+        assert got_counts == ref_counts
+
+
+def test_tail_first_signal_windows_match_column_first_reference():
+    """F-064: tail-before-select preserves exact order, index, and values."""
+    dates = pd.date_range("2020-01-02", periods=25, freq="B")
+    log_rets = pd.DataFrame(
+        {
+            "ZZZ": np.arange(25, dtype=float),
+            "AAA": np.arange(25, dtype=float) * 2.0,
+            "MMM": np.arange(25, dtype=float) * 3.0,
+        },
+        index=dates,
+    )
+    active_symbols = list(log_rets.columns)
+    for window in (5, 10, 25, 40):
+        new = log_rets.tail(window)[active_symbols]
+        old = log_rets[active_symbols].tail(window)
+        pd.testing.assert_frame_equal(new, old, check_exact=True)

@@ -45,24 +45,34 @@ from optuna.samplers import TPESampler
 
 
 from momentum_engine import UltimateConfig, OptimizationError, OptimizationErrorType
-from backtest_engine import run_backtest, apply_halt_simulation, build_precomputed_matrices, _compute_warmup_start
+from backtest_engine import run_backtest, apply_halt_simulation, build_precomputed_matrices, compute_warmup_start
 from data_cache import load_or_fetch
 from universe_manager import get_nifty500, fetch_nse_equity_universe, get_historical_universe
 
 from log_config import load_dotenv_safe
-load_dotenv_safe()
 
-
-warnings.filterwarnings("ignore")
-optuna.logging.set_verbosity(optuna.logging.WARNING)
 logger = logging.getLogger("Optimizer")
 
-if hasattr(sys.stdout, "reconfigure"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except (AttributeError, OSError, ValueError) as exc:
-        logger.debug("stdout.reconfigure unavailable; continuing with default stdout settings (%s)", exc)
-        pass
+
+def _initialise_runtime() -> None:
+    """Load .env overrides and configure optimizer-wide runtime settings.
+
+    Called explicitly from the entrypoints rather than at import time so that
+    importing this module does not mutate environment, warnings, logging or
+    stdout configuration.
+    """
+    load_dotenv_safe()
+    _refresh_env_settings()
+    warnings.filterwarnings("ignore")
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError) as exc:
+            logger.debug(
+                "stdout.reconfigure unavailable; continuing with default stdout settings (%s)",
+                exc,
+            )
 
 
 def _utc_today() -> pd.Timestamp:
@@ -72,6 +82,7 @@ def _utc_today() -> pd.Timestamp:
 
 def configure_optimizer_logging(color: bool = True) -> None:
     """Call once from __main__ before any optimizer work begins."""
+    _initialise_runtime()
     logger.setLevel(logging.INFO)
     if not logger.handlers:
         handler = logging.StreamHandler(sys.stdout)
@@ -132,8 +143,26 @@ SEARCH_SPACE_BOUNDS = {
 
 N_JOBS         = int(os.getenv("OPTUNA_N_JOBS", "1"))
 OPTUNA_SEED    = os.getenv("OPTUNA_SEED")
-# ARCH-FIX-4: SQLite is suitable for ≤4 parallel workers; use PostgreSQL for larger runs.
+# SQLite is suitable for ≤4 parallel workers; use PostgreSQL for larger runs.
 OPTUNA_STORAGE = os.getenv("OPTUNA_STORAGE", "sqlite:///data/optuna_study.db?timeout=30")
+
+_IMPORT_N_JOBS = N_JOBS
+_IMPORT_OPTUNA_SEED = OPTUNA_SEED
+_IMPORT_OPTUNA_STORAGE = OPTUNA_STORAGE
+
+
+def _refresh_env_settings() -> None:
+    """Apply OPTUNA_* values loaded from .env after runtime initialisation.
+
+    Values overridden on the module (for example by tests) are left untouched.
+    """
+    global N_JOBS, OPTUNA_SEED, OPTUNA_STORAGE
+    if N_JOBS == _IMPORT_N_JOBS:
+        N_JOBS = int(os.getenv("OPTUNA_N_JOBS", str(_IMPORT_N_JOBS)))
+    if OPTUNA_SEED == _IMPORT_OPTUNA_SEED:
+        OPTUNA_SEED = os.getenv("OPTUNA_SEED")
+    if OPTUNA_STORAGE == _IMPORT_OPTUNA_STORAGE:
+        OPTUNA_STORAGE = os.getenv("OPTUNA_STORAGE", _IMPORT_OPTUNA_STORAGE)
 
 OBJECTIVE_VERSION  = "fitness_v11_58"
 DEFAULT_STUDY_NAME = f"Momentum_Risk_Parity_{OBJECTIVE_VERSION}"
@@ -314,7 +343,7 @@ def _build_diagnostics_dict(
     n_rebalances: int, concentration_mult: float, sortino_quality: float,
     risk_penalty: float, exposure_penalty: float, dd_penalty: float,
     forced_cash_penalty: float, raw: float, score: float,
-    ceiling_hit: bool, dd_gate_hit: bool, anomaly_hit: bool,
+    dd_gate_hit: bool, anomaly_hit: bool,
     cagr_is_near_zero: bool, max_dd_is_near_zero: bool,
 ) -> dict:
     """Construct the standardized dictionary of diagnostic metrics."""
@@ -336,7 +365,6 @@ def _build_diagnostics_dict(
         "forced_cash_penalty": round(forced_cash_penalty, 4),
         "raw_score":           round(raw, 6) if not (cagr_is_near_zero and max_dd_is_near_zero) else 0.0,
         "score":               round(score, 6),
-        "ceiling_hit":         ceiling_hit,
         "dd_gate_hit":         dd_gate_hit,
         "anomaly_hit":         anomaly_hit,
     }
@@ -401,7 +429,6 @@ def _fitness_from_metrics(
     if max_dd > IS_DD_GATE:
         raw   = -(max_dd / 5.0)
         score = max(raw, -2.0)
-        ceiling_hit = False
         dd_gate_hit = True
         anomaly_hit = False
     else:
@@ -422,12 +449,10 @@ def _fitness_from_metrics(
                 + max(final_multiple - MAX_REASONABLE_FINAL_MULTIPLE, 0.0)
             )
             score       = max(raw, -2.0)
-            ceiling_hit = False
             dd_gate_hit = False
         elif cagr_is_near_zero and max_dd_is_near_zero:
             raw         = 0.0
             score       = 0.0
-            ceiling_hit = False
             dd_gate_hit = False
         else:
             raw = (
@@ -436,7 +461,6 @@ def _fitness_from_metrics(
                 - dd_penalty
             )
             score = _math.copysign(_math.log1p(abs(raw)), raw)
-            ceiling_hit = False
             score = max(score, -2.0)
             dd_gate_hit = False
 
@@ -447,7 +471,7 @@ def _fitness_from_metrics(
         cagr, max_dd, turnover, final_multiple, cagr_net, avg_cvar,
         avg_exposure, avg_positions, n_rebalances, concentration_mult,
         sortino_quality, risk_penalty, exposure_penalty, dd_penalty,
-        forced_cash_penalty, raw, score, ceiling_hit, dd_gate_hit, anomaly_hit,
+        forced_cash_penalty, raw, score, dd_gate_hit, anomaly_hit,
         cagr_is_near_zero, max_dd_is_near_zero
     )
     
@@ -572,8 +596,8 @@ def _slice_precomputed_matrices_for_fold(
     """Extract the relevant date sub-slice from precomputed data matrices for a specific WFO fold."""
     if precomputed_matrices is None:
         return None
-    warmup_oos_ts = pd.Timestamp(_compute_warmup_start(wf_oos_start, cfg))
-    warmup_is_ts = pd.Timestamp(_compute_warmup_start(wf_is_start, cfg))
+    warmup_oos_ts = pd.Timestamp(compute_warmup_start(wf_oos_start, cfg))
+    warmup_is_ts = pd.Timestamp(compute_warmup_start(wf_is_start, cfg))
     fold_start_ts = min(warmup_is_ts, warmup_oos_ts)
     oos_end_ts = pd.Timestamp(wf_oos_end)
     fold_matrices: dict = {}
@@ -607,7 +631,6 @@ def _execute_objective_fold(
 
 def _log_objective_fold_diag(trial_id: int, oos_year: int, diag: dict) -> None:
     """Log detailed diagnostic metrics for a specific trial fold to the console."""
-    ceiling_tag = " ⚠ CEILING HIT" if diag["ceiling_hit"] else ""
     ddgate_tag = " ⚠ DD-GATE (>40%)" if diag["dd_gate_hit"] else ""
     anomaly_tag = " ⚠ ANOMALOUS-RETURNS" if diag.get("anomaly_hit") else ""
     cashpen_tag = (
@@ -618,14 +641,14 @@ def _log_objective_fold_diag(trial_id: int, oos_year: int, diag: dict) -> None:
         "[Trial %s | %d] CAGR=%+.1f%%  DD=%.1f%%  Turn=%.2fx  "
         "AvgExp=%.2f  AvgPos=%.1f  AvgCVaR=%.3f%%  "
         "RiskPenalty=%.2f  ExpPenalty=%.2f  DDPenalty=%.4f  ForcedCashPen=%.4f  "
-        "RawScore=%.4f  Score=%.4f%s%s%s%s",
+        "RawScore=%.4f  Score=%.4f%s%s%s",
         trial_id, oos_year,
         diag["cagr"], abs(diag["max_dd"]), diag["turnover"],
         diag["avg_exposure"], diag["avg_positions"], diag["avg_cvar_pct"],
         diag["risk_penalty"], diag["exposure_penalty"], diag.get("dd_penalty", 0.0),
         diag.get("forced_cash_penalty", 0.0),
         diag["raw_score"], diag["score"],
-        ceiling_tag, ddgate_tag, anomaly_tag, cashpen_tag,
+        ddgate_tag, anomaly_tag, cashpen_tag,
     )
 
 
@@ -730,16 +753,14 @@ class MomentumObjective:
         aggregate = float(sum(scores) / len(scores))
         aggregate_calmar = float(sum(calmar_scores) / len(calmar_scores))
 
-        avg_cagr       = sum(d["cagr"]       for d in slice_diags) / len(slice_diags)
+        avg_cagr       = sum(d["cagr"] for d in slice_diags) / len(slice_diags)
         avg_dd         = sum(abs(d["max_dd"]) for d in slice_diags) / len(slice_diags)
-        ceiling_slices = sum(1 for d in slice_diags if d["ceiling_hit"])
         ddgate_slices  = sum(1 for d in slice_diags if d["dd_gate_hit"])
 
         logger.info(
             "[Trial %s | AGGREGATE] score=%.4f  avg_cagr=%+.1f%%  avg_dd=%.1f%%  "
-            "ceiling_hits=%d/%d  ddgate_hits=%d/%d  params=%s",
+            "ddgate_hits=%d/%d  params=%s",
             trial_id, aggregate, avg_cagr, avg_dd,
-            ceiling_slices, len(slice_diags),
             ddgate_slices,  len(slice_diags),
             {k: v for k, v in trial.params.items()},
         )
@@ -747,10 +768,9 @@ class MomentumObjective:
         if hasattr(trial, "set_user_attr"):
             trial.set_user_attr("slice_diags",     slice_diags)
             trial.set_user_attr("aggregate_score", round(aggregate, 6))
-            trial.set_user_attr("aggregate_calmar", round(aggregate_calmar, 6))  # ARCH-FIX-2
+            trial.set_user_attr("aggregate_calmar", round(aggregate_calmar, 6))
             trial.set_user_attr("avg_cagr",        round(avg_cagr, 2))
             trial.set_user_attr("avg_dd",          round(-avg_dd,  2))
-            trial.set_user_attr("ceiling_hits",    ceiling_slices)
             trial.set_user_attr("ddgate_hits",     ddgate_slices)
 
         return aggregate, aggregate_calmar
@@ -909,7 +929,7 @@ def pre_load_data(universe_type: str, cfg: UltimateConfig | None = None) -> dict
     symbols_to_fetch = list(dict.fromkeys(preload_universe + ["^NSEI", "^CRSLDX"]))
 
     _pre_load_cfg        = cfg if cfg is not None else UltimateConfig()
-    _actual_warmup_start = _compute_warmup_start(TRAIN_START, _pre_load_cfg)
+    _actual_warmup_start = compute_warmup_start(TRAIN_START, _pre_load_cfg)
     _fetch_end           = pd.Timestamp(TEST_END).strftime("%Y-%m-%d")
     logger.info(
         "Fetching %d symbols from %s (warmup) to %s...",
@@ -1045,7 +1065,7 @@ def save_optimal_config(best_params: dict, filepath: str = "data/optimal_cfg.jso
 
     try:
         os.replace(temp_path, filepath)
-    except OSError as exc:
+    except OSError:
         logger.exception("Failed to atomically replace config file %s with temp file %s.", filepath, temp_path)
         try:
             os.unlink(temp_path)
@@ -1116,8 +1136,6 @@ class BestTrialCallbackHandler:
         logger.info(f"  {'-' * 82}")
         for d in diags:
             flags = []
-            if d.get("ceiling_hit"):
-                flags.append("CEIL")
             if d.get("dd_gate_hit"):
                 flags.append("DD-GATE")
             if d.get("anomaly_hit"):
@@ -1132,12 +1150,11 @@ class BestTrialCallbackHandler:
             )
         logger.info(f"  {'-' * 82}")
         if diags:
-            avg_cagr = sum(d["cagr"]       for d in diags) / len(diags)
+            avg_cagr = sum(d["cagr"] for d in diags) / len(diags)
             avg_dd   = sum(abs(d["max_dd"]) for d in diags) / len(diags)
-            ceil_n   = sum(1 for d in diags if d.get("ceiling_hit"))
             logger.info(
-                "  %-6s  %+7.1f%%  %6.1f%%  %54s  ceiling_hits=%d/%d",
-                "AVG", avg_cagr, avg_dd, "", ceil_n, len(diags),
+                "  %-6s  %+7.1f%%  %6.1f%%",
+                "AVG", avg_cagr, avg_dd,
             )
         logger.info("")
 
@@ -1359,6 +1376,7 @@ def run_optimization(
         in_memory (bool): If True, trial history is not saved to disk.
         study_name (str): Custom name for the Optuna study instance.
     """
+    _initialise_runtime()
     universe_type = _normalize_universe_type(universe_type)
     effective_storage, effective_n_jobs = _resolve_execution_mode(in_memory)
     effective_n_jobs = _force_single_worker_if_needed(effective_n_jobs)
@@ -1384,7 +1402,6 @@ def run_optimization(
         )
 
     study = _create_optimization_study(effective_study_name, effective_storage)
-
 
     objective = MomentumObjective(
         market_data,
@@ -1437,28 +1454,19 @@ def run_optimization(
     if completed:
         top10 = sorted(completed, key=lambda t: t.values[0] if t.values else -999, reverse=True)[:10]
         print("\n\033[1;36m=== TOP-10 TRIALS DIAGNOSTIC SUMMARY ===\033[0m")
-        print(f"\033[90m{'Trial':>6}  {'Score':>7}  {'AvgCAGR':>8}  {'AvgDD':>7}  {'CeilHits':>9}  {'DDGate':>7}\033[0m")
-        print(f"\033[90m{'─'*58}\033[0m")
+        print(f"\033[90m{'Trial':>6}  {'Score':>7}  {'AvgCAGR':>8}  {'AvgDD':>7}  {'DDGate':>7}\033[0m")
+        print(f"\033[90m{'─'*48}\033[0m")
         for t in top10:
             avg_c    = t.user_attrs.get("avg_cagr",     "?")
             avg_d    = t.user_attrs.get("avg_dd",       "?")
-            c_hits   = t.user_attrs.get("ceiling_hits", "?")
             dg_hits  = t.user_attrs.get("ddgate_hits",  "?")
             scored_n = len(t.user_attrs.get("slice_diags", []))
-            c_str    = f"{c_hits}/{scored_n}" if isinstance(c_hits, int) else "?"
             dg_str   = f"{dg_hits}/{scored_n}" if isinstance(dg_hits, int) else "?"
             cagr_s   = f"{avg_c:+.1f}%" if isinstance(avg_c, float) else str(avg_c)
             dd_s     = f"{abs(avg_d):.1f}%" if isinstance(avg_d, float) else str(avg_d)
-            print(f"  #{t.number:>4}  {t.values[0]:>7.4f}  {cagr_s:>8}  {dd_s:>7}  {c_str:>9}  {dg_str:>7}")
-        print(f"\033[90m{'─'*58}\033[0m")
+            print(f"  #{t.number:>4}  {t.values[0]:>7.4f}  {cagr_s:>8}  {dd_s:>7}  {dg_str:>7}")
+        print(f"\033[90m{'─'*48}\033[0m")
         print()
-
-        c_hits   = best_trial.user_attrs.get("ceiling_hits", 0)
-        scored_n = len(best_trial.user_attrs.get("slice_diags", []))
-        if isinstance(c_hits, int) and scored_n > 0 and c_hits == scored_n:
-            print("\033[1;31m[WARNING] Best trial hit the 3.5 score ceiling on ALL scored slices.\033[0m")
-            print("\033[33m          TPE convergence may be unreliable.\033[0m")
-            print()
 
     # ── OOS Top-K tournament ─────────────────────────────────────────────────
     print(f"\n\033[1;36m=== INITIATING OUT-OF-SAMPLE (OOS) VALIDATION — TOP-{OOS_TOP_K} TOURNAMENT ===\033[0m")
@@ -1467,14 +1475,7 @@ def run_optimization(
     print(f"\033[90mPASS   = Calmar > 0.5  AND  MaxDD <= {OOS_MAX_DD_CAP:.0f}%\033[0m")
     print(f"\033[90mNEAR   = Calmar > 0.5  AND  MaxDD <= {OOS_SOFT_MAX_DD_CAP:.0f}%  (diagnostic only)\033[0m\n")
 
-    top_k_trials = _deterministic_best_trials(study)[:OOS_TOP_K]  # ARCH-FIX-2 Pareto-front seeding
-
-    if not top_k_trials:
-        logger.warning("No completed trials for OOS validation; skipping tournament.")
-        fallback_params = best_trial.user_attrs.get("resolved_cfg", {}).copy()
-        fallback_params.update(best_params)
-        save_optimal_config(fallback_params)
-        return
+    top_k_trials = _deterministic_best_trials(study)[:OOS_TOP_K]
 
     valid_fields = UltimateConfig.__dataclass_fields__
 
@@ -1485,7 +1486,7 @@ def run_optimization(
     print(f"  {'─'*79}")
 
     oos_results_list = []
-    journal_path = _oos_journal_path(effective_study_name)  # ARCH-FIX-9
+    journal_path = _oos_journal_path(effective_study_name)
     current_meta = _current_oos_meta(universe_type)
     completed_trial_ids = _load_oos_journal_records(journal_path, current_meta)
 
@@ -1498,7 +1499,7 @@ def run_optimization(
         oos_cfg = _build_oos_cfg_from_trial(trial_candidate, valid_fields)
 
         try:
-            warmup_start = _compute_warmup_start(TEST_START, oos_cfg)  # ARCH-FIX-5
+            warmup_start = compute_warmup_start(TEST_START, oos_cfg)
             clipped_matrices = _clip_oos_matrices(precomputed_matrices, warmup_start)
             oos_result = run_backtest(
                 market_data          = market_data,
@@ -1598,7 +1599,7 @@ def run_optimization(
         print(f"    {k}: \033[33m{v}\033[0m")
 
     save_optimal_config(final_oos_params)
-    if journal_path.exists():  # ARCH-FIX-9
+    if journal_path.exists():
         journal_path.unlink()
     print(
         "\n\033[1;32m[PASS]\033[0m OOS tournament complete "

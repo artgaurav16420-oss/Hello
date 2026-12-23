@@ -31,8 +31,10 @@ from momentum_engine import (
     _apply_drift_gate,
     _allocate_residual_cash,
     activate_override_on_stress,
+    build_sector_labels,
+    raw_rets_empty_after_sanitization,
 )
-from backtest_engine import BacktestEngine, run_backtest, _compute_metrics, _build_adv_vector
+from backtest_engine import BacktestEngine, run_backtest, compute_metrics, build_adv_vector
 from universe_manager import STATIC_NSE_SECTORS
 from daily_workflow import detect_and_apply_splits, save_portfolio_state, _normalise_start_date
 from signals import generate_signals
@@ -65,203 +67,22 @@ def _make_engine(max_sector_weight: float = 0.30) -> InstitutionalRiskEngine:
 # ─── signals.py ───────────────────────────────────────────────────────────────
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ─── momentum_engine.py ───────────────────────────────────────────────────────
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ─── PortfolioState.record_eod ────────────────────────────────────────────────
 
 
-
-
-
-
-
-
-
-
 # ─── universe_manager.py ──────────────────────────────────────────────────────
-
 
 
 # ─── data_cache.py ────────────────────────────────────────────────────────────
 
 
-
-
-
 # ─── backtest_engine.py ───────────────────────────────────────────────────────
 
 
-
-
-
-
-
-
-
-
-
-
-
 # ─── Gemini murder board fixes ────────────────────────────────────────────────
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 if __name__ == '__main__':
@@ -277,7 +98,7 @@ class TestBacktestEngine:
             1_000_000.0 * np.exp(np.random.default_rng(0).normal(0.001, 0.01, 104).cumsum()),
             index=idx,
         )
-        m = _compute_metrics(eq, 1_000_000.0)
+        m = compute_metrics(eq, 1_000_000.0)
         assert np.isfinite(m["sharpe"])
         assert -10.0 < m["sharpe"] < 10.0
 
@@ -288,7 +109,7 @@ class TestBacktestEngine:
         eq_vals[10] -= 50_000
         eq_vals[50] -= 50_000
         eq = pd.Series(eq_vals, index=idx)
-        m = _compute_metrics(eq, 1_000_000.0)
+        m = compute_metrics(eq, 1_000_000.0)
         assert np.isfinite(m["sortino"])
         assert m["sortino"] > 0
 
@@ -301,9 +122,9 @@ class TestBacktestEngine:
         buy_win  = Trade("SYM01", idx[0],   10, 100.0, 0.0, "BUY")
         sell_win = Trade("SYM01", idx[5],  -10, 120.0, 0.0, "SELL")   # +₹200 profit
         buy_loss = Trade("SYM02", idx[1],   5,  200.0, 0.0, "BUY")
-        sell_loss= Trade("SYM02", idx[6],  -5,  180.0, 0.0, "SELL")   # -₹100 loss
+        sell_loss = Trade("SYM02", idx[6],  -5,  180.0, 0.0, "SELL")   # -₹100 loss
     
-        m = _compute_metrics(eq, 1_000_000.0, trades=[buy_win, sell_win, buy_loss, sell_loss])
+        m = compute_metrics(eq, 1_000_000.0, trades=[buy_win, sell_win, buy_loss, sell_loss])
     
         # 1 winning round-trip out of 2 → 50 %
         assert m["hit_rate"] == pytest.approx(50.0)
@@ -689,7 +510,7 @@ class TestCVaR:
         state.exposure_multiplier = 1.0
         breach_cvar = cfg.MAX_PORTFOLIO_RISK_PCT * 2.0
         state.update_exposure(regime_score=0.5, realized_cvar=breach_cvar, cfg=cfg)
-        assert state.override_active      is True
+        assert state.override_active is True
         assert state.override_cooldown    == 4
         assert state.exposure_multiplier  < 0.5 + 1e-9, "CVaR breach must halve exposure."
 
@@ -779,7 +600,7 @@ class TestCVaR:
         engine = InstitutionalRiskEngine(cfg)
         bt     = BacktestEngine(engine, initial_cash=cfg.INITIAL_CAPITAL)
     
-        bt.state.consecutive_failures = 2 # Setup sticky failure environment to ensure reset
+        bt.state.consecutive_failures = 2  # Setup sticky failure environment to ensure reset
         bt.state.shares            = {"SYM00": 50, "SYM01": 50}
         bt.state.weights           = {"SYM00": 0.30, "SYM01": 0.30}
         bt.state.entry_prices      = {"SYM00": 100.0, "SYM01": 100.0}
@@ -1117,7 +938,7 @@ class TestWorkflowAndUtilities:
         close = pd.DataFrame(np.ones((5, 2)) * 100.0, index=idx, columns=cols)
         volume = pd.DataFrame(np.ones((5, 2)) * 1e6, index=idx, columns=cols)
     
-        adv_day0 = _build_adv_vector(cols, close, volume, idx[0])
+        adv_day0 = build_adv_vector(cols, close, volume, idx[0])
     
         assert np.allclose(adv_day0, 0.0)
 
@@ -1128,7 +949,7 @@ class TestWorkflowAndUtilities:
         close = pd.DataFrame({"SYM00": [100.0, 100.0, 100.0, 100.0]}, index=idx)
         volume = pd.DataFrame({"SYM00": [1_000_000.0, 0.0, 0.0, 0.0]}, index=idx)
     
-        adv = _build_adv_vector(cols, close, volume, idx[-1])
+        adv = build_adv_vector(cols, close, volume, idx[-1])
         assert adv[0] == pytest.approx((100.0 * 1_000_000.0) / 3.0)
 
     @staticmethod
@@ -1138,7 +959,7 @@ class TestWorkflowAndUtilities:
         close = pd.DataFrame({"SYM00": [100.0] * 6}, index=idx)
         volume = pd.DataFrame({"SYM00": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}, index=idx)
     
-        adv = _build_adv_vector(cols, close, volume, idx[-1], cfg=UltimateConfig(ADV_LOOKBACK=4))
+        adv = build_adv_vector(cols, close, volume, idx[-1], cfg=UltimateConfig(ADV_LOOKBACK=4))
     
         # T-1 volumes are [1,2,3,4,5] => last 4 mean = (2+3+4+5)/4 = 3.5; close=100
         assert adv[0] == pytest.approx(350.0)
@@ -1249,32 +1070,25 @@ class TestWorkflowAndUtilities:
     
         # Same-day: last bar == execution_date — must NOT raise (not look-ahead)
         same_day = log_rets.index.max()
-        try:
-            engine.optimize(
-                np.array([0.001, 0.002, 0.0005, 0.0015]),
-                log_rets, np.ones(4) * 1e6, np.ones(4) * 200, 1_000_000.0,
-                exposure_multiplier=1.0, execution_date=same_day,
-            )
-        except OptimizationError as e:
-            assert not ("T-1 violation" in str(e) and e.error_type == OptimizationErrorType.DATA), (
-                "Same-day execution_date must not raise T-1 error (FIX-NEW-ME-04 uses strict >)"
-            )
-        except Exception:
-            pass  # solver/history errors are irrelevant to this test
-    
+        same_day_weights = engine.optimize(
+            np.array([0.001, 0.002, 0.0005, 0.0015]),
+            log_rets, np.ones(4) * 1e6, np.ones(4) * 200, 1_000_000.0,
+            exposure_multiplier=1.0, execution_date=same_day,
+        )
+        assert isinstance(same_day_weights, np.ndarray)
+        assert same_day_weights.shape == (4,)
+        assert np.all(np.isfinite(same_day_weights))
+
         # Mid-history: history extends past execution_date — must raise DATA
         mid_date = log_rets.index[60]
-        try:
+        with pytest.raises(OptimizationError) as exc_info:
             engine.optimize(
                 np.array([0.001, 0.002, 0.0005, 0.0015]),
                 log_rets, np.ones(4) * 1e6, np.ones(4) * 200, 1_000_000.0,
                 exposure_multiplier=1.0, execution_date=mid_date,
             )
-            raise AssertionError("Expected OptimizationError: history extends past execution_date")
-        except OptimizationError as e:
-            assert e.error_type == OptimizationErrorType.DATA, (
-                f"Expected DATA error for T-1 violation, got {e.error_type}: {e}"
-            )
+        assert exc_info.value.error_type == OptimizationErrorType.DATA
+        assert "T-1 violation" in str(exc_info.value)
 
     @staticmethod
     def test_normalise_start_date_default_and_validation():
@@ -1461,7 +1275,7 @@ class TestWorkflowAndUtilities:
                     np.log1p(returns.loc[:date].iloc[:-1])
                     .replace([np.inf, -np.inf], np.nan)
                 )
-                adv_vector = _build_adv_vector(symbols, close, volume, date, cfg=cfg)
+                adv_vector = build_adv_vector(symbols, close, volume, date, cfg=cfg)
                 if live_state.shares:
                     compute_book_cvar(live_state, prices_t, symbols, hist_log_rets, cfg)
                 prev_idx = close.index.get_loc(date) - 1
@@ -1538,7 +1352,7 @@ class TestWorkflowAndUtilities:
 
     @staticmethod
     def test_volume_no_lookahead():
-        from backtest_engine import _build_adv_vector
+        from backtest_engine import build_adv_vector
     
         n_days, n_syms = 50, 3
         cols = [f"SYM{i:02d}" for i in range(n_syms)]
@@ -1549,7 +1363,7 @@ class TestWorkflowAndUtilities:
         friday = idx[-1]
         volume.loc[friday] = 1e12
     
-        adv_fri = _build_adv_vector(cols, close, volume, friday)
+        adv_fri = build_adv_vector(cols, close, volume, friday)
     
         expected_notional = close.loc[:friday, cols[0]].iloc[:-1] * volume.loc[:friday, cols[0]].iloc[:-1]
         expected_ma = float(expected_notional.rolling(20, min_periods=1).mean().iloc[-1])
@@ -1741,6 +1555,36 @@ class TestWorkflowAndUtilities:
 
         assert bt.state.consecutive_failures == 0
 
+    @staticmethod
+    def test_solver_setup_pins_adaptive_rho_interval(monkeypatch):
+        import momentum_optimizer as mo
+
+        captured = {}
+        real_osqp_cls = mo.osqp.OSQP
+
+        class _RecordingOSQP:
+            def __init__(self):
+                self._inner = real_osqp_cls()
+
+            def setup(self, *args, **kwargs):
+                captured.update(kwargs)
+                return self._inner.setup(*args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(mo.osqp, "OSQP", _RecordingOSQP)
+        engine = _make_engine()
+        engine.optimize(
+            np.array([0.001, 0.002, 0.0005, 0.0015]),
+            _make_log_rets(100, 4), np.ones(4) * 1e6,
+            np.ones(4) * 200, 1_000_000.0,
+            exposure_multiplier=1.0,
+        )
+
+        assert captured["adaptive_rho"] is True
+        assert captured["adaptive_rho_interval"] == 25
+
 
 class TestMomentumEngine:
     """
@@ -1803,7 +1647,7 @@ class TestMomentumEngine:
         active_symbols = ["SYM1"]
         
         # Mock scenario_losses to simulate high risk
-        scenario_losses = np.full((100, 1), 0.1) # 10% loss scenario
+        scenario_losses = np.full((100, 1), 0.1)  # 10% loss scenario
 
         trade_log = []
         execute_rebalance(
@@ -1812,7 +1656,7 @@ class TestMomentumEngine:
             prices,
             active_symbols,
             cfg,
-            apply_decay=True, # Critical for triggering the CVaR check
+            apply_decay=True,  # Critical for triggering the CVaR check
             scenario_losses=scenario_losses,
             trade_log=trade_log
         )
@@ -1877,7 +1721,7 @@ class TestMomentumEngine:
         # We use update_exposure for this, assuming no new breach
         state.update_exposure(regime_score=0.5, realized_cvar=0.0, cfg=cfg)
         assert state.override_cooldown == 3
-        assert state.override_active is True # Still active during cooldown
+        assert state.override_active is True  # Still active during cooldown
 
         state.update_exposure(regime_score=0.5, realized_cvar=0.0, cfg=cfg)
         assert state.override_cooldown == 2
@@ -1918,6 +1762,7 @@ class TestMomentumEngine:
         bt.state.consecutive_failures = 2 
     
         import unittest.mock as mock
+
         def _fail_opt(*args, **kwargs):
             raise OptimizationError("Solver failed", OptimizationErrorType.NUMERICAL)
     
@@ -1968,3 +1813,442 @@ class TestMomentumEngine:
         to_close = _collect_force_close_symbols(state, prices, cfg, 1)
         assert to_close == {"A"}
         assert state.absent_periods.get("A") == 1
+
+
+def test_build_sector_labels_accepts_string_sector_maps():
+    labels = build_sector_labels(
+        ["AAA.NS", "BBB.NS", "CCC.NS", "DDD.NS"],
+        {"AAA.NS": "Energy", "BBB.NS": "IT", "CCC.NS": "Energy"},
+    )
+
+    assert labels is not None
+    assert labels.dtype.kind in ("i", "u")
+    np.testing.assert_array_equal(labels, [0, 1, 0, -1])
+
+
+def test_build_sector_labels_preserves_integer_sector_maps():
+    labels = build_sector_labels(
+        ["AAA.NS", "BBB.NS"], {"AAA.NS": 0, "BBB.NS": 0}
+    )
+
+    assert labels is not None
+    np.testing.assert_array_equal(labels, [0, 0])
+
+
+def test_build_sector_labels_offsets_string_sectors_past_integer_labels():
+    labels = build_sector_labels(
+        ["AAA.NS", "BBB.NS", "CCC.NS", "DDD.NS"],
+        {"AAA.NS": 0, "BBB.NS": "Energy", "CCC.NS": "IT"},
+    )
+
+    assert labels is not None
+    np.testing.assert_array_equal(labels, [0, 1, 2, -1])
+
+
+def test_raw_rets_empty_after_sanitization_handles_empty_and_nonfinite():
+    assert raw_rets_empty_after_sanitization(pd.DataFrame()) is True
+    assert raw_rets_empty_after_sanitization(
+        pd.DataFrame({"A": [np.nan, np.nan]}, index=[0, 1])
+    ) is True
+    assert raw_rets_empty_after_sanitization(
+        pd.DataFrame({"A": [np.inf, -np.inf]}, index=[0, 1])
+    ) is True
+    assert raw_rets_empty_after_sanitization(
+        pd.DataFrame({"A": [np.inf, 0.01]}, index=[0, 1])
+    ) is False
+
+
+def test_normalize_ns_ticker_strips_suffix_before_null_like_check():
+    from shared_utils import normalize_ns_ticker
+
+    assert normalize_ns_ticker("NA.NS") == ""
+    assert normalize_ns_ticker("NAN.NS") == ""
+    assert normalize_ns_ticker("NULL.NS") == ""
+    assert normalize_ns_ticker("reliance.bo") == "RELIANCE.NS"
+    assert normalize_ns_ticker("^NSEI") == "^NSEI"
+    assert normalize_ns_ticker(None) == ""
+
+
+def test_prepare_cvar_returns_matches_full_history_reference_with_inf_nan():
+    """F-063: tail-first CVaR preparation is exactly equivalent to full-frame."""
+    from momentum_engine import _prepare_cvar_returns
+
+    rng = np.random.default_rng(2)
+    idx = pd.date_range("2020-01-01", periods=80, freq="B")
+    hist = pd.DataFrame(
+        rng.normal(0.0, 0.01, size=(80, 4)), index=idx, columns=list("ABCD")
+    )
+    hist.iloc[55:60, 0] = np.nan
+    hist.iloc[58, 0] = np.inf
+    hist.iloc[60:65, 1] = -np.inf
+    hist.iloc[65:80, 2] = np.nan
+    hist.iloc[50:70, 3] = np.nan
+
+    def old_reference(frame, held, t_cvar):
+        rets = frame.reindex(columns=held, fill_value=np.nan)
+        return (
+            rets.replace([np.inf, -np.inf], np.nan)
+            .ffill()
+            .iloc[-t_cvar:]
+            .copy()
+        )
+
+    for t_cvar in (0, 1, 5, 20, 90):
+        for held in (["A", "B", "C", "D"], ["D", "A", "A", "MISSING"]):
+            new = _prepare_cvar_returns(hist, held, t_cvar)
+            old = old_reference(hist, held, t_cvar)
+            pd.testing.assert_frame_equal(new, old, check_exact=True)
+
+
+def test_record_current_volatility_tail_equivalent_to_full_history():
+    """F-063: tail-first rolling volatility matches full-frame calculation."""
+    from momentum_engine import _record_current_volatility
+
+    rng = np.random.default_rng(4)
+    idx = pd.date_range("2020-01-01", periods=60, freq="B")
+    hist = pd.DataFrame(
+        rng.normal(0.0, 0.01, size=(60, 3)), index=idx, columns=["A", "B", "C"]
+    )
+    hist.iloc[40, 0] = np.inf
+    hist.iloc[50:60, 1] = np.nan
+    hist.iloc[55, 2] = -np.inf
+    cfg = UltimateConfig(GHOST_VOL_LOOKBACK=20, CVAR_LOOKBACK=30)
+
+    state_new = PortfolioState(cash=1000.0)
+    state_old = PortfolioState(cash=1000.0)
+    _record_current_volatility(state_new, hist.tail(30), cfg)
+
+    vol_window = max(5, cfg.GHOST_VOL_LOOKBACK)
+    old_rolling = (
+        hist.replace([np.inf, -np.inf], np.nan)
+        .iloc[-vol_window:]
+        .std()
+        .dropna()
+    )
+    state_old.record_volatility(
+        current_date=pd.Timestamp(hist.index[-1]),
+        vol_by_symbol={
+            str(sym): float(max(vol, 1e-4)) for sym, vol in old_rolling.items()
+        },
+        cap=cfg.CVAR_LOOKBACK,
+    )
+
+    assert state_new.last_known_volatility == state_old.last_known_volatility
+    for sym in state_old.vol_hist:
+        assert list(state_new.vol_hist[sym]) == list(state_old.vol_hist[sym])
+
+
+def test_materialize_full_log_rets_keeps_off_universe_held_symbols():
+    """Held symbols outside the bounded active window keep full history."""
+    from momentum_engine import (
+        RebalanceContext,
+        _materialize_full_log_rets,
+    )
+
+    n_days = 60
+    idx = pd.date_range("2020-01-02", periods=n_days, freq="B")
+    rng = np.random.default_rng(17)
+    full_log = pd.DataFrame(
+        rng.normal(0.001, 0.01, size=(n_days, 3)),
+        index=idx,
+        columns=["A", "B", "OFF"],
+    )
+    bounded = full_log[["A", "B"]].tail(20)
+    ctx = RebalanceContext(
+        active_symbols=["A", "B"],
+        log_rets=bounded,
+        valuation_prices=np.array([100.0, 100.0]),
+        exec_prices=np.array([100.0, 100.0]),
+        pv=1e6,
+        adv_vector=np.ones(2) * 1e6,
+        prev_weights={},
+        regime_score=0.5,
+        gross_exposure=1.0,
+        sector_labels=None,
+        cfg=UltimateConfig(),
+        state=PortfolioState(cash=1e6),
+        rebalance_date=idx[-1],
+        log_rets_full_arr=full_log.values,
+        log_rets_full_index=idx,
+        log_rets_full_columns=list(full_log.columns),
+        log_rets_full_end=n_days,
+    )
+
+    reconstructed = _materialize_full_log_rets(ctx, ["A", "OFF"])
+
+    pd.testing.assert_frame_equal(reconstructed, full_log[["A", "OFF"]])
+
+
+def test_pipeline_optimizer_and_cvar_use_reconstructed_full_history(monkeypatch):
+    """F-062: bounded context source reconstructs optimizer/CVaR full frames."""
+    import momentum_engine as me
+    from momentum_engine import (
+        RebalanceContext,
+        run_rebalance_pipeline,
+        _materialize_full_log_rets,
+        compute_book_cvar,
+    )
+
+    rng = np.random.default_rng(11)
+    n_days = 160
+    idx = pd.date_range("2020-01-02", periods=n_days, freq="B")
+    symbols = ["A", "B", "C"]
+    returns = pd.DataFrame(
+        rng.normal(0.001, 0.01, size=(n_days, 3)), index=idx, columns=symbols
+    )
+    arr = np.log1p(returns).replace([np.inf, -np.inf], np.nan).values
+    full_log = pd.DataFrame(arr, index=idx, columns=symbols)
+    bounded = full_log.tail(126)
+    cfg = UltimateConfig(
+        HISTORY_GATE=20,
+        KNIFE_WINDOW=20,
+        CVAR_LOOKBACK=20,
+        GHOST_VOL_LOOKBACK=10,
+        MAX_POSITIONS=2,
+        SIGNAL_LAG_DAYS=0,
+        ADV_LOOKBACK=5,
+    )
+    fast = full_log.ewm(halflife=cfg.HALFLIFE_FAST).mean().iloc[-1].values
+    slow = full_log.ewm(halflife=cfg.HALFLIFE_SLOW).mean().iloc[-1].values
+
+    class FakeEngine:
+        def __init__(self):
+            self.seen = None
+
+        def optimize(self, **kwargs):
+            self.seen = dict(kwargs)
+            return np.zeros(len(kwargs["expected_returns"]))
+
+    engine = FakeEngine()
+    state = PortfolioState(cash=1e6)
+    ctx = RebalanceContext(
+        active_symbols=symbols,
+        log_rets=bounded,
+        valuation_prices=np.array([100.0, 100.0, 100.0]),
+        exec_prices=np.array([100.0, 100.0, 100.0]),
+        pv=1e6,
+        adv_vector=np.ones(3) * 1e6,
+        prev_weights={},
+        regime_score=0.5,
+        gross_exposure=1.0,
+        sector_labels=None,
+        cfg=cfg,
+        state=state,
+        rebalance_date=idx[-1],
+        engine=engine,
+        precomputed_fast_ema=fast,
+        precomputed_slow_ema=slow,
+        log_rets_full_arr=arr,
+        log_rets_full_index=idx,
+        log_rets_full_columns=list(symbols),
+        log_rets_full_end=n_days,
+    )
+
+    reconstructed = _materialize_full_log_rets(ctx, ["C", "A"])
+    pd.testing.assert_frame_equal(reconstructed, full_log[["C", "A"]])
+
+    monkeypatch.setattr(me, "execute_rebalance", lambda *args, **kwargs: 0.0)
+    result = run_rebalance_pipeline(ctx)
+    assert result.optimization_succeeded
+    selected = list(engine.seen["historical_returns"].columns)
+    assert selected
+    pd.testing.assert_frame_equal(
+        engine.seen["historical_returns"], full_log[selected]
+    )
+
+    state_full = PortfolioState(
+        cash=1000.0, shares={"A": 10}, last_known_prices={"A": 100.0}
+    )
+    state_bounded = PortfolioState(
+        cash=1000.0, shares={"A": 10}, last_known_prices={"A": 100.0}
+    )
+    prices = np.array([100.0, 100.0, 100.0])
+    cvar_full = compute_book_cvar(state_full, prices, symbols, full_log, cfg)
+    cvar_bounded = compute_book_cvar(
+        state_bounded, prices, symbols, bounded, cfg,
+        cvar_source_log_rets=full_log[["A"]],
+    )
+    assert cvar_bounded == pytest.approx(cvar_full, rel=0, abs=1e-15)
+    assert state_bounded.last_known_volatility == state_full.last_known_volatility
+
+
+def test_momentum_engine_import_preloads_osqp_before_numeric_stack_without_side_effects():
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent
+    code = textwrap.dedent(
+        """
+        import builtins
+        import osqp  # pre-import native stack on every platform
+        import pandas  # pre-imported to isolate engine side effects
+        import sys
+        import warnings
+
+        before_filters = list(warnings.filters)
+        calls = []
+        orig_filterwarnings = warnings.filterwarnings
+
+        def spy(*args, **kwargs):
+            calls.append((args, kwargs))
+            return orig_filterwarnings(*args, **kwargs)
+
+        warnings.filterwarnings = spy
+
+        first_imports = []
+        orig_import = builtins.__import__
+
+        def import_spy(name, *args, **kwargs):
+            if name in {"osqp", "numpy", "pandas"} and name not in first_imports:
+                first_imports.append(name)
+            return orig_import(name, *args, **kwargs)
+
+        builtins.__import__ = import_spy
+        try:
+            import momentum_engine
+        finally:
+            builtins.__import__ = orig_import
+            warnings.filterwarnings = orig_filterwarnings
+
+        assert first_imports[:1] == ["osqp"], first_imports
+        assert "momentum_optimizer" not in sys.modules
+        assert "sklearn" not in sys.modules
+        assert calls == []
+        assert warnings.filters == before_filters
+        assert "InstitutionalRiskEngine" not in vars(momentum_engine)
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_momentum_config_import_is_lightweight_and_side_effect_free():
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent
+    code = textwrap.dedent(
+        """
+        import sys
+        import warnings
+
+        before_filters = list(warnings.filters)
+        import momentum_config
+        for module_name in (
+            "numpy",
+            "pandas",
+            "osqp",
+            "scipy",
+            "sklearn",
+            "momentum_engine",
+            "momentum_state",
+            "momentum_optimizer",
+        ):
+            assert module_name not in sys.modules, module_name
+        assert warnings.filters == before_filters
+        assert momentum_config.UltimateConfig().MAX_POSITIONS > 0
+        assert callable(momentum_config.to_ns)
+        assert callable(momentum_config.to_bare)
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_momentum_engine_lazy_exports_preserve_public_api():
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent
+    code = textwrap.dedent(
+        """
+        import osqp_preimport  # noqa: F401
+        import pickle
+        import sys
+        import momentum_engine as me
+        from momentum_engine import PortfolioState, UltimateConfig, to_bare, to_ns
+
+        assert UltimateConfig.__module__ == "momentum_config"
+        assert PortfolioState.__module__ == "momentum_state"
+        assert to_ns.__module__ == "momentum_config"
+        assert to_bare.__module__ == "momentum_config"
+        assert "momentum_optimizer" not in sys.modules
+        assert "InstitutionalRiskEngine" not in vars(me)
+
+        from momentum_engine import InstitutionalRiskEngine
+
+        assert InstitutionalRiskEngine.__name__ == "InstitutionalRiskEngine"
+        assert InstitutionalRiskEngine.__module__ == "momentum_optimizer"
+        assert "momentum_optimizer" in sys.modules
+        assert me.InstitutionalRiskEngine is InstitutionalRiskEngine
+        assert callable(me.raw_rets_empty_after_sanitization)
+        assert me.raw_rets_empty_after_sanitization.__module__ == "momentum_optimizer"
+        assert me.osqp is sys.modules["osqp"]
+
+        cfg = UltimateConfig()
+        assert pickle.loads(pickle.dumps(cfg)) == cfg
+        assert repr(cfg).startswith("UltimateConfig(")
+        state = PortfolioState(cash=100.0, shares={"A": 1})
+        restored = pickle.loads(pickle.dumps(state))
+        assert restored.cash == 100.0
+        assert restored.shares == {"A": 1}
+        assert repr(state).startswith("PortfolioState(")
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_execute_rebalance_deploys_residual_cash_in_second_pass():
+    cfg = UltimateConfig(MAX_SINGLE_NAME_WEIGHT=1.0, ROUND_TRIP_SLIPPAGE_BPS=0.0)
+    state = PortfolioState(cash=1_000.0)
+
+    slippage = execute_rebalance(
+        state=state,
+        target_weights=np.array([0.50, 0.20]),
+        prices=np.array([100.0, 50.0]),
+        active_symbols=["A", "B"],
+        cfg=cfg,
+    )
+
+    assert state.shares == {"A": 7, "B": 5}
+    assert state.weights["A"] == pytest.approx(0.7)
+    assert state.weights["B"] == pytest.approx(0.25)
+    assert state.cash == pytest.approx(50.0)
+    assert slippage == 0.0

@@ -1,32 +1,32 @@
 """
 historical_builder.py
 =====================
-Generate point-in-time (PIT) universe snapshots for survivorship-safe backtests.
+Build point-in-time (PIT) universe files for survivorship-safe backtests from
+local raw archive data.
 
-PRIMARY DATA SOURCE (replaces deleted GitHub repo):
-    Wayback Machine archives of the official NSE Indices constituent CSV:
-        https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv
+Primary data source:
+    data/raw_nifty_archives.csv, produced by build_historical_fallback.py
+    (Wayback Machine snapshots of the official NSE Nifty 500 constituent CSV
+    plus volume-gated fallbacks). Supported archive layouts:
+        Format A: long rows: date,ticker
+        Format B: wide rows by ticker: ticker,YYYY-MM-DD,...
+        Format C: wide rows by date: date,TICKER_A,TICKER_B,...
 
-    The Wayback Machine has been archiving this URL at least monthly since ~2015.
-    Each archived snapshot captures the exact list as published by NSE on that date,
-    giving us genuine semi-annual PIT data (Nifty 500 rebalances Jan & Jul each year).
+Pipeline:
+    1. build_historical_csv() normalizes the archive into a (date, ticker) CSV.
+    2. build_parquet_from_csv() converts that CSV into the PIT parquet consumed
+       by universe_manager.get_historical_universe() (one row per snapshot date
+       with a "tickers" list column).
 
-    Strategy:
-        1. Query CDX API to find all 200-OK snapshots of the NSE CSV.
-        2. Keep one snapshot per calendar month (dedup by YYYYMM).
-        3. Download each snapshot and extract the 'Symbol' column.
-        4. Write a dated (date, ticker) CSV → pass to build_parquet_from_csv().
-
-FALLBACK (if Wayback Machine is unavailable):
-    Reconstruct approximate PIT membership from yfinance market-cap + volume data:
-    at each semi-annual rebalance date, rank all NSE stocks by trailing 6-month
-    average market cap and keep the top 500 with sufficient trading history.
-    This is an approximation (~5% error) but vastly better than 100% survivorship bias.
+If data/raw_nifty_archives.csv is absent, main() delegates to
+build_historical_fallback.run() to generate it. nse_total is not built from
+this archive: no public historical constituent archive exists for the full NSE
+Total universe.
 """
 
 from __future__ import annotations
 
-import io
+import osqp_preimport  # noqa: F401 # MUST be first to prevent Windows Access Violation
 import logging
 from pathlib import Path
 
@@ -34,7 +34,6 @@ import pandas as pd
 import requests
 
 from shared_utils import (
-    NSE_URL_NIFTY500_INDEX_CONSTITUENT_CSV,
     normalize_ns_ticker,
 )
 
@@ -53,211 +52,12 @@ REMOTE_ARCHIVE_URLS: dict[str, list[str]] = {
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
-# Official NSE constituent CSV URLs (current)
-_NSE_NIFTY500_CSV_URL = NSE_URL_NIFTY500_INDEX_CONSTITUENT_CSV
-
-# Wayback Machine endpoints
-_WBM_CDX_URL   = "https://web.archive.org/cdx/search/cdx"
-_WBM_FETCH_URL = "https://web.archive.org/web/{ts}if_/{url}"
-
-# Minimum number of Wayback snapshots required to trust the archive
-_MIN_SNAPSHOTS = 12   # at least 1 year of monthly snapshots
-
-# Semi-annual rebalance months (Nifty 500 rebalances in Jan & Jul effective dates
-# are usually late March and late September)
-_REBALANCE_MONTHS = {3, 9}   # March and September effective dates
-
-# Fallback: all NSE-listed tickers for yfinance approximation
-_FALLBACK_APPROX_N = 500
-DELISTED_TICKERS_FILE = DATA_DIR / "nse_delisted_historical.csv"
-
 _HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
     )
 }
-
-# ── Ticker normalisation ───────────────────────────────────────────────────────
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# WAYBACK MACHINE APPROACH
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _wayback_cdx_snapshots(url: str, start_year: int = 2015) -> list[str]:
-    """
-    Query the Wayback Machine CDX API and return a list of YYYYMMDDHHMMSS
-    timestamps for all 200-OK snapshots of `url`, deduplicated to one per month.
-
-    Returns [] on any network/parse failure.
-    """
-    params = {
-        "url":      url,
-        "output":   "json",
-        "fl":       "timestamp,statuscode",
-        "filter":   "statuscode:200",
-        "collapse": "timestamp:6",   # one per month (YYYYMM)
-        "from":     f"{start_year}",
-        "limit":    "500",
-    }
-    try:
-        resp = requests.get(
-            _WBM_CDX_URL, params=params, headers=_HEADERS, timeout=30
-        )
-        resp.raise_for_status()
-        rows = resp.json()
-        # rows[0] is the header row ["timestamp","statuscode"]
-        timestamps = [r[0] for r in rows[1:] if r[1] == "200"]
-        logger.info(
-            "[HistoricalBuilder] Wayback CDX found %d monthly snapshots for %s",
-            len(timestamps), url,
-        )
-        return timestamps
-    except Exception as exc:
-        logger.warning(
-            "[HistoricalBuilder] Wayback CDX query failed for %s: %s", url, exc
-        )
-        return []
-
-
-def _wayback_fetch_csv(wbm_timestamp: str, original_url: str) -> pd.DataFrame | None:
-    """
-    Fetch a specific Wayback Machine snapshot and parse it as a CSV.
-    Returns a DataFrame or None on failure.
-    """
-    fetch_url = _WBM_FETCH_URL.format(ts=wbm_timestamp, url=original_url)
-    try:
-        resp = requests.get(fetch_url, headers=_HEADERS, timeout=30)
-        resp.raise_for_status()
-        content = resp.content
-
-        # niftyindices.com CSVs are sometimes latin-1 encoded
-        for enc in ("utf-8", "latin-1", "cp1252"):
-            try:
-                df = pd.read_csv(io.BytesIO(content), encoding=enc)
-                if not df.empty and len(df.columns) >= 3:
-                    return df
-            except Exception:
-                continue
-        return None
-    except Exception as exc:
-        logger.debug(
-            "[HistoricalBuilder] Wayback fetch failed (ts=%s): %s",
-            wbm_timestamp, exc,
-        )
-        return None
-
-
-def _extract_symbols_from_nse_csv(df: pd.DataFrame) -> list[str]:
-    """
-    Extract NSE ticker symbols from an ind_nifty500list.csv DataFrame.
-
-    Searches for known symbol column names and falls back to a regex scan
-    across all columns if a direct match is not found.
-
-    Args:
-        df (pd.DataFrame): Raw CSV data from NSE/Wayback.
-
-    Returns:
-        list[str]: Sorted list of .NS-suffixed tickers.
-    """
-    # Normalise column names
-    df.columns = [str(c).strip().lower() for c in df.columns]
-
-    # Try 'symbol' column first (official NSE format)
-    for col in ("symbol", "symbols", "ticker", "nse symbol", "nse_symbol"):
-        if col in df.columns:
-            raw = df[col].dropna().astype(str).str.strip()
-            tickers = [t for t in (normalize_ns_ticker(s) for s in raw if s and s.upper() != "SYMBOL") if t]
-            if tickers:
-                return sorted(set(tickers))
-
-    # Fallback: scan all columns for NSE-like symbols (all-caps, 2-15 chars)
-    import re
-    pattern = re.compile(r"^[A-Z][A-Z0-9&\-]{1,14}$")
-    candidates: set[str] = set()
-    for col in df.columns:
-        for val in df[col].dropna().astype(str):
-            v = val.strip().upper()
-            if pattern.match(v) and v not in {"SERIES", "ISIN", "INDUSTRY", "NAME"}:
-                candidates.add(normalize_ns_ticker(v))
-
-    return sorted(candidates)
-
-
-def _get_rebalance_dates(start_year: int = 2015, end_year: int | None = None) -> list[str]:
-    """
-    Generate approximate semi-annual rebalance dates: last Friday of March and
-    September for each year from start_year to end_year (inclusive).
-    """
-    end_year = end_year or pd.Timestamp.today().year + 1
-    dates = []
-    for y in range(start_year, end_year + 1):
-        for month in (3, 9):
-            # Find last Friday of the month
-            last_day = pd.Timestamp(f"{y}-{month:02d}-28")
-            # Advance to end of month
-            last_day = last_day + pd.offsets.MonthEnd(0)
-            # Rewind to Friday
-            offset = (last_day.weekday() - 4) % 7
-            friday = last_day - pd.Timedelta(days=offset)
-            dates.append(friday.strftime("%Y-%m-%d"))
-    return dates
-
-
-def _approximate_nifty500_at_date(
-    date: str,
-    candidate_tickers: list[str],
-    market_data: dict,
-    lookback_days: int = 126,
-    top_n: int = 500,
-    min_trading_days: int = 60,
-) -> list[str]:
-    """
-    Approximate Nifty 500 membership at `date` by ranking `candidate_tickers`
-    by trailing average market cap (close × volume proxy) over `lookback_days`.
-
-    This is NOT point-in-time membership but is far better than using today's list
-    for all historical dates. Expected error: ~5-10% of constituents.
-
-    Parameters
-    ----------
-    date             : YYYY-MM-DD reference date
-    candidate_tickers: universe of tickers to rank (broader than 500)
-    market_data      : dict of {ticker: pd.DataFrame with Close/Volume columns}
-    lookback_days    : number of trading days to look back for the rank
-    top_n            : number of stocks to include (500 for Nifty 500)
-    min_trading_days : minimum trading days in lookback to be eligible
-
-    Returns sorted list of .NS tickers.
-    """
-    ref = pd.Timestamp(date)
-    scores: dict[str, float] = {}
-
-    for ticker in candidate_tickers:
-        df = market_data.get(ticker)
-        if df is None or df.empty:
-            continue
-        try:
-            hist = df.loc[:ref].tail(lookback_days)
-            if len(hist) < min_trading_days:
-                continue
-            # Use close price as market-cap proxy (equal-weighted — we don't have
-            # shares-outstanding data, but price ranking is highly correlated with
-            # market cap for NSE stocks as larger companies tend to have higher prices)
-            avg_close = float(hist["Close"].mean())
-            avg_vol   = float(hist["Volume"].replace(0, float("nan")).mean())
-            if pd.isna(avg_close) or pd.isna(avg_vol) or avg_close <= 0 or avg_vol <= 0:
-                continue
-            # Score = log(price) + 0.5 * log(volume) — emphasizes large liquid stocks
-            import math
-            scores[ticker] = math.log(avg_close) + 0.5 * math.log(avg_vol)
-        except Exception:
-            continue
-
-    ranked = sorted(scores.keys(), key=lambda t: scores[t], reverse=True)
-    return ranked[:top_n]
 
 
 def build_parquet_from_csv(csv_path: str, output_path: str) -> Path:
@@ -281,7 +81,8 @@ def build_parquet_from_csv(csv_path: str, output_path: str) -> Path:
         raise ValueError(
             f"[HistoricalBuilder] CSV at {csv_path} is empty or missing required columns."
         )
-    # BUG-HB-02: parse_dates is deprecated in pandas 2.x; use explicit pd.to_datetime instead.
+    # Parse the date column explicitly with pd.to_datetime so malformed values
+    # are coerced to NaT and dropped below.
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     df = df[df["date"].notna()].copy()
 
@@ -344,9 +145,9 @@ def bootstrap_historical_parquet(
     idx = pd.DatetimeIndex([pd.Timestamp.today().normalize()], name="date")
     df = pd.DataFrame({"tickers": [tickers]}, index=idx)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # FIX-NEW-HB-01: pin engine="pyarrow" so list-valued tickers cells round-trip
-    # correctly.  universe_manager._load_historical_universe_df also pins pyarrow,
-    # so both ends of the parquet channel now use the same engine.
+    # Pin engine="pyarrow" so list-valued tickers cells round-trip correctly.
+    # universe_manager._load_historical_universe_df also pins pyarrow, so both
+    # ends of the parquet channel use the same engine.
     try:
         df.to_parquet(path, engine="pyarrow")
     except Exception:
@@ -477,10 +278,8 @@ def verify_parquet(parquet_path: str) -> bool:
 
 def build_historical_csv(universe_type: str, output_path: str) -> Path:
     """
-    Build a PIT (date, ticker) CSV for `universe_type` using the Wayback Machine
-    as the primary data source.
-
-    Falls back to an approximate yfinance market-cap ranking if Wayback fails.
+    Build a PIT (date, ticker) CSV for `universe_type` from the local raw
+    archive data/raw_nifty_archives.csv produced by build_historical_fallback.py.
 
     Parameters
     ----------
@@ -541,11 +340,11 @@ def _load_master_archive(universe_type: str) -> pd.DataFrame:
         tcol = cols[norm.index("ticker")]
         value_cols = [c for c in cols if c != tcol]
         melted = df.melt(id_vars=[tcol], value_vars=value_cols, var_name="date", value_name="included")
-        # FIX-NEW-HB-02: pd.to_numeric(errors="coerce") converts any non-numeric
-        # cell (e.g. empty string, "N/A") to NaN; fillna(0) then maps NaN → 0;
-        # "> 0" rejects zeros, negatives, and the coerced NaN placeholders.
-        # This means only strictly positive numeric values count as "present",
-        # which is the correct semantics for membership flags in all known formats.
+        # pd.to_numeric(errors="coerce") converts any non-numeric cell (e.g.
+        # empty string, "N/A") to NaN; fillna(0) then maps NaN → 0; "> 0"
+        # rejects zeros, negatives, and the coerced NaN placeholders. Only
+        # strictly positive numeric values count as "present", the correct
+        # semantics for membership flags in all known formats.
         included = pd.to_numeric(melted["included"], errors="coerce").fillna(0) > 0
         out = melted.loc[included, ["date", tcol]].rename(columns={tcol: "ticker"})
     # Format C: wide rows by date -> date,TICKER_A,TICKER_B,...
@@ -607,12 +406,15 @@ def main() -> None:
     Build the full set of PIT universe files needed for survivorship-safe backtests.
 
     Steps:
-        1. Build PIT CSV for nifty500 via Wayback Machine (or yfinance approximation).
-        2. Convert CSV to parquet.
-        3. Verify the parquet for obvious bias.
+        1. Build the nifty500 PIT CSV from data/raw_nifty_archives.csv via
+           build_historical_csv(); if the archive is absent, delegate to
+           build_historical_fallback.run() to generate it.
+        2. Convert the CSV to parquet via build_parquet_from_csv().
+        3. Verify the parquet for obvious bias (--verify).
 
-    Note: nse_total is intentionally skipped — no public historical constituent
-    archive exists for the full NSE total universe.
+    Note: nse_total is intentionally skipped unless an archive or remote URL is
+    configured — no public historical constituent archive exists for the full
+    NSE Total universe.
     """
     logging.basicConfig(
         level=logging.INFO,

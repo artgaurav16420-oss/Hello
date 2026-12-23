@@ -29,7 +29,6 @@ pytest_output.txt
 scratch/
 docs/
 env_setup.bat
-requirements-lock.txt
 
 # OS specific
 .DS_Store

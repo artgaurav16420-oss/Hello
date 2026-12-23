@@ -3,23 +3,9 @@ universe_manager.py — Universe Fetching & Caching v11.46
 --------------------------------------------------------
 Robust fetching of NSE/Nifty 500 universes, sector mappings, and
 point-in-time historical constituents to eliminate backtest survivorship bias.
-
-BUG FIXES (murder board):
-- FIX-MB-SECTORTOCTOU: get_sector_map cache read inside lock on update path.
-- FIX-MB-UM-01: Threaded sector fallback _fetch_single_sector now respects
-  cfg.SECTOR_FETCH_TIMEOUT via a module-level default. Previously the yfinance
-  call used no timeout, allowing 30-second blocks per symbol in degraded
-  network conditions (8 threads × 30s = 240s hang).
-- FIX-MB-UM-02: get_historical_universe logs a warning when it detects a
-  duplicate-index parquet (constituents is a pd.Series) so operators are
-  aware of the structural issue rather than it being silently handled.
-- FIX-MB-M-03: _apply_adv_filter relaxed from all-or-nothing to symbol-level
-  ADV=0 fallback. Missing symbols (delisted / no history / provider gap) are
-  treated as ADV=0 and logged at DEBUG rather than failing the entire chunk.
-  UniverseFetchError is only raised when a chunk returns zero symbols total.
-- BUG-FIX-SESSION-LEAK: _fetch_single_sector now uses `with requests.Session()`
-  context manager, ensuring urllib3 connection pools and sockets are released
-  immediately rather than being abandoned to the GC in TIME_WAIT state.
+Sector lookups are cached, network fetches use bounded timeouts and close their
+HTTP sessions deterministically, and historical parquet/cache data is bounded
+and validated before use.
 """
 
 from __future__ import annotations
@@ -28,7 +14,8 @@ import json
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from functools import partial
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Callable, Dict, List, Optional, Tuple, cast
@@ -201,7 +188,7 @@ _UNIVERSE_LOOKUP_CACHE_LOCK = threading.Lock()
 _HISTORICAL_UNIVERSE_DF_CACHE: Dict[Path, Tuple[float, pd.DataFrame]] = {}
 _HISTORICAL_UNIVERSE_DATES_CACHE: Dict[Path, pd.DatetimeIndex] = {}
 _UNIVERSE_LOOKUP_CACHE: Dict[tuple[str, pd.Timestamp], List[str]] = {}
-# BUG-UM-02: bound the cache to prevent unbounded growth in long-running processes.
+# Bound the cache to prevent unbounded growth in long-running processes.
 _HISTORICAL_CACHE_MAXSIZE: int = 32
 _UNIVERSE_LOOKUP_CACHE_MAXSIZE = 1024
 
@@ -350,7 +337,7 @@ def _load_historical_universe_df(hist_file: Path) -> pd.DataFrame:
             for key in stale_keys:
                 _UNIVERSE_LOOKUP_CACHE.pop(key, None)
 
-    # FIX-NEW-UM-02: the parquet files written by historical_builder store list-
+    # The parquet files written by historical_builder store list-
     # valued cells in the "tickers" column.  pyarrow preserves Python lists
     # natively via its list<string> type; fastparquet serialises them differently
     # and may fail on read or return strings instead of lists.  Pin engine="pyarrow"
@@ -370,7 +357,7 @@ def _load_historical_universe_df(hist_file: Path) -> pd.DataFrame:
         mtime_after = hist_file.stat().st_mtime
     except OSError:
         return df
-    # FIX-MB-UM-03: FIFO eviction — mirror the pattern used for
+    # FIFO eviction — mirror the pattern used for
     # _UNIVERSE_LOOKUP_CACHE to bound memory in long-running processes.
     with _HISTORICAL_UNIVERSE_DF_CACHE_LOCK:
         if mtime_after != mtime:
@@ -403,7 +390,7 @@ def get_historical_universe(universe_type: str, date: pd.Timestamp) -> List[str]
     1) Historical parquet snapshots (highest priority, survivorship-safe).
     2) Point-in-time CSV snapshots (legacy fallback).
 
-    FIX-MB-UM-02: Logs a warning when constituents is returned as a pd.Series
+    Logs a warning when constituents is returned as a pd.Series
     (indicating a duplicate-index parquet) so operators are aware rather than
     the structural issue being silently absorbed.
 
@@ -473,7 +460,7 @@ def get_historical_universe(universe_type: str, date: pd.Timestamp) -> List[str]
                     constituents = df.loc[target_date, "tickers"]
 
                     if isinstance(constituents, pd.Series):
-                        # FIX-MB-UM-02: warn about duplicate-index parquet so operators
+                        # Warn about duplicate-index parquet so operators
                         # can investigate and rebuild if necessary.
                         logger.warning(
                             "[Universe] %s parquet has duplicate index rows for date %s "
@@ -489,7 +476,7 @@ def get_historical_universe(universe_type: str, date: pd.Timestamp) -> List[str]
                     else:
                         result = _normalize_historical_members(_coerce_historical_members(constituents))
 
-                    # BUG-UM-02: evict the oldest entry (FIFO) when cache reaches max size.
+                    # Evict the oldest entry (FIFO) when cache reaches max size.
                     with _UNIVERSE_LOOKUP_CACHE_LOCK:
                         if len(_UNIVERSE_LOOKUP_CACHE) >= _UNIVERSE_LOOKUP_CACHE_MAXSIZE:
                             oldest_key = next(iter(_UNIVERSE_LOOKUP_CACHE))
@@ -551,20 +538,6 @@ def _save_universe_cache(data: dict) -> None:
     except Exception as exc:
         logger.error("[Universe] Failed to save cache: %s", exc)
 
-def invalidate_universe_cache() -> None:
-    """
-    Force-delete the local universe cache file.
-
-    This should be used when upstream metadata has changed or if the
-    local cache is suspected of being corrupt.
-    """
-    try:
-        with _UNIVERSE_CACHE_FILE_LOCK:
-            _get_universe_cache_file().unlink(missing_ok=True)
-        logger.info("[Universe] Cache invalidated.")
-    except OSError as e:
-        logger.error("[Universe] Failed to invalidate cache: %s", e)
-
 # ─── ADV Liquidity Filter ─────────────────────────────────────────────────────
 
 def _apply_adv_filter(tickers: List[str], cfg=None) -> List[str]:
@@ -580,16 +553,14 @@ def _apply_adv_filter(tickers: List[str], cfg=None) -> List[str]:
     Returns:
         List[str]: Symbols that passed the liquidity gate.
     """
-    from momentum_engine import UltimateConfig
-    from data_cache import load_or_fetch
-
     if cfg is None:
+        from momentum_engine import UltimateConfig
         cfg = UltimateConfig()
 
     adv_lookback_raw = getattr(cfg, "ADV_LOOKBACK", None)
     lookback = 20 if adv_lookback_raw is None else int(adv_lookback_raw)
 
-    tz_ist: "datetime.tzinfo"
+    tz_ist: tzinfo
     try:
         tz_ist = ZoneInfo(TIMEZONE_IST)
     except ZoneInfoNotFoundError:
@@ -614,9 +585,9 @@ def _apply_adv_filter(tickers: List[str], cfg=None) -> List[str]:
 
     for chunk_idx, chunk in enumerate(chunks):
         try:
-            data = load_or_fetch(chunk, start_date, end_date, cfg=cfg)
-            # FIX-MB-M-03: relax the all-or-nothing policy introduced in
-            # FIX-NEW-UM-01.  The previous guard raised RuntimeError whenever
+            data = data_cache.load_or_fetch(chunk, start_date, end_date, cfg=cfg)
+            # Relax the all-or-nothing policy: the previous guard raised
+            # RuntimeError whenever
             # ANY symbol in a 75-symbol chunk had no data, breaking the entire
             # ADV filter for universes that contain even one recently-listed,
             # delisted, or provider-unavailable stock.  The Nifty 500 routinely
@@ -825,70 +796,196 @@ def get_nifty500(cfg=None, apply_adv_filter: bool = False) -> List[str]:
         apply_adv_filter=apply_adv_filter,
     )
 
+class _SectorTimeoutSession(requests.Session):
+    """requests.Session that applies a default timeout to every request.
+
+    yfinance does not consistently pass a timeout to the session it uses, so
+    this subclass enforces the configured sector-fetch timeout regardless of
+    which request helper yfinance calls. Explicit caller timeouts are overridden
+    so a single slow symbol cannot stall the scan beyond the configured bound.
+    """
+
+    def __init__(self, timeout: float) -> None:
+        super().__init__()
+        self._sector_timeout = timeout
+
+    def request(self, method, url, **kwargs):  # type: ignore[override]
+        kwargs["timeout"] = self._sector_timeout
+        return super().request(method, url, **kwargs)
+
+
+def _bare_ticker(t: str) -> str:
+    """Strip any NSE/BSE exchange suffix to get the bare ticker symbol.
+
+    Stripping '.NS', '.BO' and '.BSE' ensures BSE-suffixed inputs resolve from
+    the static map and persistent cache rather than falling through to the
+    expensive live-fetch path.
+    """
+    for sfx in (".NS", ".BO", ".BSE"):
+        if t.endswith(sfx):
+            return t[: -len(sfx)]
+    return t
+
+
+def _resolve_sectors_from_cache(
+    candidates: List[str],
+    sector_cache: dict,
+    sector_cache_fetched_at,
+    resolved_map: Dict[str, str],
+) -> List[str]:
+    """Resolve missing sector labels from cached entries when still fresh.
+
+    Args:
+        candidates (List[str]): Bare tickers missing from static sector map.
+        sector_cache (dict): Cached sector payload keyed by bare ticker.
+        sector_cache_fetched_at (str | None): Fallback cache timestamp for legacy entries.
+        resolved_map (Dict[str, str]): Map to populate with resolved sectors.
+
+    Returns:
+        List[str]: Candidate tickers still unresolved after cache lookup.
+
+    Raises:
+        Exception: Propagates unexpected cache parsing/runtime failures.
+    """
+    still_missing: List[str] = []
+    for bare_ticker in candidates:
+        if bare_ticker in sector_cache:
+            cached_sector, fetched_at = _normalize_sector_cache_entry(
+                sector_cache[bare_ticker],
+                fallback_fetched_at=sector_cache_fetched_at,
+            )
+            if cached_sector is not None and _is_cache_entry_fresh(fetched_at):
+                resolved_map[bare_ticker] = cached_sector
+                continue
+        still_missing.append(bare_ticker)
+    return still_missing
+
+
+def _fetch_single_sector(sym: str, sector_timeout: float) -> Tuple[str, Optional[str]]:
+    """Fetch one symbol's sector in threaded fallback mode.
+
+    Attaches a timeout-enforcing requests.Session to the yfinance Ticker so the
+    timeout is enforced by the urllib3 socket layer and works in any thread.
+    """
+    try:
+        import yfinance as yf
+
+        timeout = max(1.0, float(sector_timeout))
+        # Use a context manager so the connection pool and sockets are released
+        # immediately when the function returns.
+        with _SectorTimeoutSession(timeout) as session:
+            ticker_obj = yf.Ticker(sym + ".NS", session=session)
+            info = (ticker_obj.info) or {}
+            result_sector = str(info.get("sector", "Unknown") or "Unknown")
+        return sym, result_sector
+    except Exception as e:
+        logger.debug("Failed to fetch sector for %s: %s", sym, e, exc_info=True)
+        return sym, None
+
+
+def _fetch_sectors_live(
+    missing_tickers: List[str],
+    resolved_map: Dict[str, str],
+    sector_timeout: float,
+) -> Dict[str, str]:
+    """Fetch sectors for missing tickers from yfinance with batch + threaded fallback.
+
+    Returns:
+        Dict[str, str]: Sectors fetched during this round, keyed by bare symbol.
+    """
+    logger.info("[Universe] Fetching sector data for %d missing tickers...", len(missing_tickers))
+    import yfinance as yf
+
+    fetched_this_round: Dict[str, str] = {}
+    try:
+        batch_symbols = " ".join(f"{sym}.NS" for sym in missing_tickers)
+        timeout = max(1.0, float(sector_timeout))
+        with _SectorTimeoutSession(timeout) as session:
+            try:
+                batch = yf.Tickers(batch_symbols, session=session)
+            except TypeError:
+                batch = yf.Tickers(batch_symbols)
+            ticker_objs = getattr(batch, "tickers", {}) or {}
+            for bare_sym in missing_tickers:
+                ns_sym = f"{bare_sym}.NS"
+                ticker_obj = ticker_objs.get(ns_sym)
+                if ticker_obj is None:
+                    try:
+                        ticker_obj = yf.Ticker(ns_sym, session=session)
+                    except TypeError:
+                        ticker_obj = yf.Ticker(ns_sym)
+                try:
+                    info = getattr(ticker_obj, "info", {}) or {}
+                    # An empty info dict usually means yfinance hit a rate limit
+                    # or the symbol is delisted. Log at DEBUG so operators can
+                    # correlate missing sector data with provider throttling
+                    # without flooding production logs.
+                    if not info:
+                        logger.debug(
+                            "[Universe] Empty info dict for %s — "
+                            "possible rate limit or delisted symbol; defaulting to 'Unknown'.",
+                            bare_sym,
+                        )
+                    sector = str(info.get("sector", "Unknown") or "Unknown")
+                    resolved_map[bare_sym] = sector
+                    fetched_this_round[bare_sym] = sector
+                except Exception as e:
+                    logger.debug("Failed to fetch sector for %s: %s", bare_sym, e, exc_info=True)
+    except Exception as exc:
+        logger.warning(
+            "[Universe] Batch sector fetch failed (%s). Falling back to threaded lookup.",
+            exc,
+            exc_info=True,
+        )
+
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(missing_tickers)))) as pool:
+            sector_results = pool.map(
+                partial(_fetch_single_sector, sector_timeout=sector_timeout),
+                missing_tickers,
+            )
+            for sym, sector_value in sector_results:
+                if sector_value is not None:
+                    sector_str = str(sector_value)
+                    resolved_map[sym] = sector_str
+                    fetched_this_round[sym] = sector_str
+
+        resolved_in_fallback = sum(1 for sym in missing_tickers if sym in resolved_map)
+        if resolved_in_fallback == 0 and missing_tickers:
+            logger.warning(
+                "[Universe] Sector fallback resolved 0/%d symbols. All individual yfinance fetches failed — possible network partition or rate limit.",
+                len(missing_tickers),
+            )
+        elif resolved_in_fallback < len(missing_tickers):
+            logger.info(
+                "[Universe] Sector fallback resolved %d/%d symbols.",
+                resolved_in_fallback, len(missing_tickers),
+            )
+    return fetched_this_round
+
+
 def get_sector_map(tickers: List[str], use_cache: bool = True, cfg=None) -> Dict[str, str]:
     """
     Retrieves sector classifications for a list of tickers.
 
-    FIX-MB-SECTORTOCTOU: Cache read on update path moved inside the lock.
-    FIX-MB-UM-01: Threaded fallback _fetch_single_sector now passes a timeout
-      to yfinance (cfg.SECTOR_FETCH_TIMEOUT, defaulting to 8s) to prevent
-      long per-symbol hangs in degraded network conditions.
+    Static NSE sectors are resolved immediately; remaining tickers are looked up
+    in the persistent cache under lock and then fetched from yfinance with the
+    configured SECTOR_FETCH_TIMEOUT (default 8s), falling back to a threaded
+    per-symbol lookup if the batch request fails.
     """
     # Resolve timeout from cfg if provided
     sector_timeout = float(
         getattr(cfg, "SECTOR_FETCH_TIMEOUT", _DEFAULT_SECTOR_FETCH_TIMEOUT)
     ) if cfg is not None else _DEFAULT_SECTOR_FETCH_TIMEOUT
 
-    def _bare(t: str) -> str:
-        """Strip any NSE/BSE exchange suffix to get the bare ticker symbol.
-
-        FIX-BUG-11: the original code only stripped '.NS'.  A ticker arriving
-        as 'RELIANCE.BO' or 'RELIANCE.BSE' would not match STATIC_NSE_SECTORS
-        and fall through to the expensive live-fetch path even though RELIANCE
-        is a well-known symbol.  Strip all three suffixes so BSE-suffixed inputs
-        resolve correctly from the static map and the persistent cache.
-        """
-        for sfx in (".NS", ".BO", ".BSE"):
-            if t.endswith(sfx):
-                return t[: -len(sfx)]
-        return t
-
-    resolved_map = {}
-    missing_tickers = []
+    resolved_map: Dict[str, str] = {}
+    missing_tickers: List[str] = []
 
     for ticker in tickers:
-        bare_ticker = _bare(ticker)
+        bare_ticker = _bare_ticker(ticker)
         if bare_ticker in STATIC_NSE_SECTORS:
             resolved_map[bare_ticker] = STATIC_NSE_SECTORS[bare_ticker]
         else:
             missing_tickers.append(bare_ticker)
-
-    def _resolve_missing_from_sector_cache(candidates: list[str], sector_cache: dict, sector_cache_fetched_at) -> list[str]:
-        """Resolve missing sector labels from cached entries when still fresh.
-
-        Args:
-            candidates (list[str]): Bare tickers missing from static sector map.
-            sector_cache (dict): Cached sector payload keyed by bare ticker.
-            sector_cache_fetched_at (str | None): Fallback cache timestamp for legacy entries.
-
-        Returns:
-            list[str]: Candidate tickers still unresolved after cache lookup.
-
-        Raises:
-            Exception: Propagates unexpected cache parsing/runtime failures.
-        """
-        still_missing: list[str] = []
-        for bare_ticker in candidates:
-            if bare_ticker in sector_cache:
-                cached_sector, fetched_at = _normalize_sector_cache_entry(
-                    sector_cache[bare_ticker],
-                    fallback_fetched_at=sector_cache_fetched_at,
-                )
-                if cached_sector is not None and _is_cache_entry_fresh(fetched_at):
-                    resolved_map[bare_ticker] = cached_sector
-                    continue
-            still_missing.append(bare_ticker)
-        return still_missing
 
     if missing_tickers and use_cache:
         with _UNIVERSE_CACHE_FILE_LOCK:
@@ -897,8 +994,8 @@ def get_sector_map(tickers: List[str], use_cache: bool = True, cfg=None) -> Dict
             sector_cache = sector_map_cache.get("sectors", {})
             sector_cache_fetched_at = sector_map_cache.get("fetched_at")
 
-        missing_tickers = _resolve_missing_from_sector_cache(
-            missing_tickers, sector_cache, sector_cache_fetched_at
+        missing_tickers = _resolve_sectors_from_cache(
+            missing_tickers, sector_cache, sector_cache_fetched_at, resolved_map
         )
 
     if missing_tickers:
@@ -912,127 +1009,14 @@ def get_sector_map(tickers: List[str], use_cache: bool = True, cfg=None) -> Dict
                     sector_cache = sector_map_cache.get("sectors", {})
                     sector_cache_fetched_at = sector_map_cache.get("fetched_at")
 
-                missing_tickers = _resolve_missing_from_sector_cache(
-                    missing_tickers, sector_cache, sector_cache_fetched_at
+                missing_tickers = _resolve_sectors_from_cache(
+                    missing_tickers, sector_cache, sector_cache_fetched_at, resolved_map
                 )
 
             if missing_tickers:
-                logger.info("[Universe] Fetching sector data for %d missing tickers...", len(missing_tickers))
-                import yfinance as yf
-
-                fetched_this_round: Dict[str, str] = {}
-                try:
-                    batch_symbols = " ".join(f"{sym}.NS" for sym in missing_tickers)
-                    _timeout = max(1.0, float(sector_timeout))
-                    with requests.Session() as _session:
-                        _orig_request = _session.request
-                        _session.request = lambda method, url, **kwargs: _orig_request(  # type: ignore[method-assign]
-                            method, url,
-                            timeout=kwargs.pop("timeout", _timeout),
-                            **kwargs,
-                        )
-                        try:
-                            batch = yf.Tickers(batch_symbols, session=_session)
-                        except TypeError:
-                            batch = yf.Tickers(batch_symbols)
-                        ticker_objs = getattr(batch, "tickers", {}) or {}
-                        for bare_sym in missing_tickers:
-                            ns_sym = f"{bare_sym}.NS"
-                            ticker_obj = ticker_objs.get(ns_sym)
-                            if ticker_obj is None:
-                                try:
-                                    ticker_obj = yf.Ticker(ns_sym, session=_session)
-                                except TypeError:
-                                    ticker_obj = yf.Ticker(ns_sym)
-                            try:
-                                info = getattr(ticker_obj, "info", {}) or {}
-                                # FIX-NEW-UM-03: an empty info dict usually means yfinance hit
-                                # a rate limit or the symbol is delisted.  Log at DEBUG so
-                                # operators can correlate missing sector data with provider
-                                # throttling without flooding production logs.
-                                if not info:
-                                    logger.debug(
-                                        "[Universe] Empty info dict for %s — "
-                                        "possible rate limit or delisted symbol; defaulting to 'Unknown'.",
-                                        bare_sym,
-                                    )
-                                sector = str(info.get("sector", "Unknown") or "Unknown")
-                                resolved_map[bare_sym] = sector
-                                fetched_this_round[bare_sym] = sector
-                            except Exception as e:
-                                logger.debug("Failed to fetch sector for %s: %s", bare_sym, e, exc_info=True)
-                except Exception as exc:
-                    logger.warning("[Universe] Batch sector fetch failed (%s). Falling back to threaded lookup.", exc, exc_info=True)
-
-                    # FIX-MB-UM-01: pass sector_timeout to each individual yfinance call
-                    # to prevent indefinite hangs (previously no timeout was set, allowing
-                    # up to 30s per symbol × 8 workers = 240s total wall-time hang).
-                    def _fetch_single_sector(sym: str) -> Tuple[str, Optional[str]]:
-                        """Fetch one symbol sector in fallback threaded mode.
-
-                        Args:
-                            sym (str): Bare ticker symbol without exchange suffix.
-
-                        Returns:
-                            Tuple[str, Optional[str]]: Symbol and resolved sector value.
-
-                        Raises:
-                            Exception: Propagates yfinance/network errors after logging.
-                        """
-                        # BUG-FIX-SIGNAL: The previous implementation used signal.alarm()
-                        # (SIGALRM) inside this worker function.  Python's signal module
-                        # strictly requires that signals are set and handled only in the
-                        # main thread.  Calling signal.signal() or signal.alarm() from a
-                        # ThreadPoolExecutor worker raises ValueError instantly, crashing
-                        # the entire fallback sector fetch.
-                        #
-                        # Fix: attach a requests.Session with a socket-level timeout to
-                        # the yfinance Ticker object.  The timeout is enforced by the
-                        # urllib3 socket layer and works correctly in any thread.
-                        try:
-                            # requests is already imported at module level;
-                            # use it directly rather than re-importing inside the worker.
-                            _timeout = max(1.0, float(sector_timeout))
-                            # BUG-FIX-SESSION-LEAK: use context manager so the
-                            # urllib3 connection pool and underlying sockets are
-                            # released immediately when the function returns.
-                            # Without this, 100 missing tickers = 100 Sessions =
-                            # ~200 sockets abandoned to the GC in TIME_WAIT state.
-                            with requests.Session() as _session:
-                                # Wrap Session.request so every call carries the timeout,
-                                # regardless of which yfinance code path invokes it.
-                                _orig_request = _session.request
-                                _session.request = lambda method, url, **kwargs: _orig_request(  # type: ignore[method-assign]
-                                    method, url,
-                                    timeout=kwargs.pop("timeout", _timeout),
-                                    **kwargs,
-                                )
-                                ticker_obj = yf.Ticker(sym + ".NS", session=_session)
-                                info = (ticker_obj.info) or {}
-                                result_sector = str(info.get("sector", "Unknown") or "Unknown")
-                            return sym, result_sector
-                        except Exception as e:
-                            logger.debug("Failed to fetch sector for %s: %s", sym, e, exc_info=True)
-                            return sym, None
-
-                    with ThreadPoolExecutor(max_workers=min(8, max(1, len(missing_tickers)))) as pool:
-                        for sym, sector in pool.map(_fetch_single_sector, missing_tickers):  # type: ignore[assignment]
-                            if sector is not None:
-                                sector_str = str(sector)
-                                resolved_map[sym] = sector_str
-                                fetched_this_round[sym] = sector_str
-
-                    resolved_in_fallback = sum(1 for sym in missing_tickers if sym in resolved_map)
-                    if resolved_in_fallback == 0 and missing_tickers:
-                        logger.warning(
-                            "[Universe] Sector fallback resolved 0/%d symbols. All individual yfinance fetches failed — possible network partition or rate limit.",
-                            len(missing_tickers),
-                        )
-                    elif resolved_in_fallback < len(missing_tickers):
-                        logger.info(
-                            "[Universe] Sector fallback resolved %d/%d symbols.",
-                            resolved_in_fallback, len(missing_tickers),
-                        )
+                fetched_this_round = _fetch_sectors_live(
+                    missing_tickers, resolved_map, sector_timeout
+                )
 
                 # Final brief cache write after network work is complete.
                 if use_cache and fetched_this_round:
@@ -1058,6 +1042,6 @@ def get_sector_map(tickers: List[str], use_cache: bool = True, cfg=None) -> Dict
 
     final_map = {}
     for ticker in tickers:
-        bare_ticker = _bare(ticker)
+        bare_ticker = _bare_ticker(ticker)
         final_map[ticker] = resolved_map.get(bare_ticker, "Unknown")
     return final_map
