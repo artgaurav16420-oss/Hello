@@ -4,44 +4,8 @@ signals.py — Deterministic Regime & Momentum Kernel v11.48
 Generates momentum Z-scores, handles liquidity filtering, calculates
 macro regime penalties, and implements the Dispersion-Normalized Continuity Bonus.
 
-BUG FIXES (murder board):
-- FIX-MB-GATENAMES: gate_counts dictionary keys renamed from misleading
-  "history_gated" / "adv_gated" / "knife_gated" to "history_failed" /
-  "adv_failed" / "knife_failed". The old names implied "count that passed the
-  gate" but the values were counts of stocks that FAILED (were removed). All
-  callers (daily_workflow.py log line) updated accordingly.
-- FIX-MB-REGIMEWARMUP: Documented the known warm-up limitation where
-  min_periods=252 on the long-term EWMA causes the regime vol floor to be used
-  for the first ~252 trading days of any backtest. This does not introduce
-  incorrect results — it is conservative (uses the hard-coded floor) — but is
-  now clearly documented so users understand the first year's regime calibration.
-- FIX-MB2-BREADTHNONE: compute_regime_score short-history branch hard-coded
-  min_obs=20, ignoring cfg.REGIME_SMA_WINDOW. With a large SMA window config
-  a symbol with only 21 rows trivially beats its own 20-row expanding mean,
-  producing a false-bullish breadth signal on thin data. Now uses the same 80%
-  proportional floor as the full-history branch (min 5 rows).
-- FIX-MB2-GATETOCTOU: knife_failed gate count now includes symbols softly
-  suppressed by knife_pre_bonus_suppress (continuity bonus blocked but adj_score
-  not set to -inf), not just hard-gated symbols with adj_score == -inf.
-- FIX-MB-DISPERSION: Continuity bonus now multiplied by cross-sectional return
-  dispersion (std_cross clamped at CONTINUITY_DISPERSION_FLOOR). Previously
-  base_bonus = min(CONTINUITY_BONUS, cap) was applied without dispersion scaling,
-  meaning CONTINUITY_DISPERSION_FLOOR in UltimateConfig was defined but never
-  used. This made the bonus scale-invariant and caused tests asserting
-  dispersion-scaled values to fail.
-- FIX-MB-H-03: std_cross is set to CONTINUITY_DISPERSION_FLOOR when
-  gate_pass_mask is all-False, preventing the continuity bonus from being
-  inflated by a degenerate all-symbol pool that includes illiquid and
-  thin-history names.
-- FIX-MB-L-02: compute_regime_score breadth fallback now explicitly assigns
-  breadth_component = 0.5 and logs at DEBUG, replacing a silent `pass`.
-- BUG-FIX-HISTORY-GATE: generate_signals history gate now counts valid rows
-  only in the tail(HISTORY_GATE) window, not across the entire history.
-  A gapped stock (old data + listing gap + few new bars) could pass the
-  total-count gate while having insufficient recent history for the EWM.
-- BUG-FIX-BROAD-EXCEPT: compute_single_adv now catches specific exception
-  types (KeyError, TypeError, ValueError, AttributeError, IndexError) instead
-  of bare Exception, so genuine bugs surface rather than returning 0.0.
+gate_counts dictionary keys use a "_failed" suffix because each value counts
+symbols removed by that gate, not symbols that passed.
 """
 
 from __future__ import annotations
@@ -52,7 +16,7 @@ from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 import numpy as np
 import pandas as pd
 
-from shared_utils import compute_notional_volume
+from shared_utils import compute_notional_volume, normalize_ns_ticker
 
 if TYPE_CHECKING:
     from momentum_engine import UltimateConfig
@@ -76,7 +40,7 @@ def compute_regime_score(
     Low score -> Risk-off (downward trend, high volatility)
     idx_hist must contain only fully completed trading sessions. It must NOT include any partial intraday bar.
 
-    WARM-UP NOTE (FIX-MB-REGIMEWARMUP): The long-term EWMA volatility baseline
+    WARM-UP NOTE: The long-term EWMA volatility baseline
     uses min_periods=252 to prevent cold-start false precision. For the first
     ~252 trading days of any backtest this returns NaN, causing the code to fall
     back to vol_floor as the long-term baseline. The dynamic threshold therefore
@@ -164,8 +128,8 @@ def compute_regime_score(
         vol_mult = float(cfg.REGIME_VOL_MULTIPLIER) if cfg else 1.5
 
         lt_ewma_span = int(cfg.REGIME_LT_VOL_EWMA_SPAN) if cfg else 1260
-        # FIX-MB-REGIMEWARMUP: min_periods=252 prevents cold-start false precision.
-        # Returns NaN for the first ~252 days → falls back to vol_floor below.
+        # min_periods=252 prevents cold-start false precision; the series is NaN
+        # for the first ~252 days and falls back to vol_floor below.
         lt_ewma_var = all_returns.ewm(span=lt_ewma_span, adjust=False, min_periods=252).var()
         if pd.notna(lt_ewma_var.iloc[-1]) and lt_ewma_var.iloc[-1] > 0:
             long_term_vol = float(lt_ewma_var.iloc[-1] ** 0.5 * np.sqrt(252))
@@ -189,7 +153,7 @@ def compute_regime_score(
     breadth_component = 0.5
     _sma_win = int(cfg.REGIME_SMA_WINDOW) if cfg else 200
     if universe_close_hist is not None and not universe_close_hist.empty:
-        # FIX-NEW-SIG-02: exclude benchmark index columns (names starting with
+        # Exclude benchmark index columns (names starting with
         # "^") before computing breadth. When the active universe is empty or
         # not yet passed, universe_close_hist may contain only index tickers such
         # as ^NSEI / ^CRSLDX. A rising index trivially beats its own SMA,
@@ -198,7 +162,7 @@ def compute_regime_score(
         # no eligible equity positions to allocate to.
         equity_cols = [c for c in universe_close_hist.columns if not str(c).startswith("^")]
         if not equity_cols:
-            # FIX-MB-L-02: All columns are benchmarks (e.g. ^NSEI / ^CRSLDX only).
+            # All columns are benchmarks (e.g. ^NSEI / ^CRSLDX only).
             # Set breadth explicitly to 0.5 so the fallback is robust to future
             # refactoring that moves the initialisation, and log at DEBUG so
             # operators can correlate benchmark-only universes with neutral breadth.
@@ -221,9 +185,9 @@ def compute_regime_score(
                     last_valid = _hist.iloc[-1][valid]
                     breadth_component = float((last_valid > sma_vals.reindex(last_valid.index, fill_value=np.nan)).mean())
                 else:
-                    # S-02: symmetric DEBUG log for full-history path when no
-                    # symbols pass the validity filter (mirrors FIX-MB-L-02 for
-                    # the short-history branch). Allows operators to correlate a
+                    # Symmetric DEBUG log for the full-history path when no
+                    # symbols pass the validity filter (mirrors the short-history
+                    # branch). Allows operators to correlate a
                     # neutral breadth signal with data gaps in the close matrix.
                     logger.debug(
                         "[Signals] Full-history breadth: no symbols passed validity filter "
@@ -231,7 +195,7 @@ def compute_regime_score(
                         min_obs,
                     )
             else:
-                # FIX-MB2-BREADTHNONE: proportional floor, min 5 rows.
+                # Proportional floor, min 5 rows.
                 min_obs = max(5, int(np.ceil(len(_hist) * 0.8)))
                 obs_count = _hist.notna().sum()
                 sma_vals = _hist.iloc[:-1].expanding(min_periods=min_obs).mean().iloc[-1]  # exclude current bar to match long-history branch (no look-ahead)
@@ -272,7 +236,7 @@ def _check_market_crash(
     px_slice = close_hist.tail(65).loc[:, equity_cols]
     rolling_sma50 = px_slice.rolling(window=50, min_periods=20).mean().shift(1).tail(15)
 
-    # BUG-SIG-04: if rolling_sma50 is entirely NaN (e.g. insufficient
+    # If rolling_sma50 is entirely NaN (e.g. insufficient
     # history during warmup), breadth_flags.mean() would return 0.0,
     # triggering a false bear signal. Skip the breadth override entirely.
     if not rolling_sma50.notna().any().any():
@@ -293,7 +257,7 @@ def _check_market_crash(
     logger.debug("[Signals] Breadth calculated: current=%.2f, min=%.2f", current_breadth, min_recent_breadth)
     if current_breadth < 0.35:
         return 0.0
-    # S-03: When min_recent_breadth < 0.35 AND current_breadth < 0.50,
+    # When min_recent_breadth < 0.35 AND current_breadth < 0.50,
     # return 0.0 (full regime shutdown — not caution cap).
     valid_days = denominator > 0
     if valid_days.any() and float(breadth_history[valid_days].min()) < 0.35 and current_breadth < 0.50:
@@ -326,7 +290,7 @@ def compute_single_adv(df: pd.DataFrame, cfg: Optional['UltimateConfig'] = None)
         )
         return adv_val if np.isfinite(adv_val) else 0.0
     except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
-        # BUG-FIX-BROAD-EXCEPT: catch only expected data-shape errors.
+        # Catch only expected data-shape errors.
         # A bare `except Exception` would silently swallow unexpected bugs
         # (e.g. a Pandas API change) and return 0.0 for all symbols,
         # destroying the portfolio without any visible crash.
@@ -344,11 +308,9 @@ def compute_adv(
     Compute Average Daily Notional Volume for every symbol in a single
     vectorized pass.
     """
-    from momentum_engine import to_ns
-
     notional_cols: Dict[str, pd.Series] = {}
     for symbol in active_symbols:
-        ns_sym = to_ns(symbol)
+        ns_sym = normalize_ns_ticker(symbol)
         df = market_data.get(ns_sym)
         if df is not None and "Close" in df.columns and "Volume" in df.columns:
             notional_cols[symbol] = compute_notional_volume(df)
@@ -392,6 +354,8 @@ def generate_signals(
     adv_arr:      np.ndarray,
     cfg:          'UltimateConfig',
     prev_weights: Optional[Dict[str, float]] = None,
+    precomputed_fast_ema: Optional[np.ndarray] = None,
+    precomputed_slow_ema: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, List[int], dict]:
     """
     Core momentum generation engine.
@@ -408,7 +372,7 @@ def generate_signals(
         "knife_failed"   : symbols removed by the falling-knife gate
         "selected"       : symbols passing all gates and selected for the portfolio
 
-    NOTE on key naming (FIX-MB-GATENAMES): The dict keys use "_failed" suffix to
+    NOTE on key naming: The dict keys use a "_failed" suffix to
     be unambiguous — the count is the number of symbols REMOVED by that gate, not
     the number that passed. Callers that log these values should use language like
     "removed by history gate" not "history-gated symbols passed".
@@ -436,7 +400,7 @@ def generate_signals(
             )
         signal_log_rets = log_rets
 
-    # [PHASE 2 FIX] C-01: Guard against empty signal_log_rets after lag
+    # Guard against empty signal_log_rets after lag
     # truncation.  When SIGNAL_LAG_DAYS >= len(log_rets) the slice produces an
     # empty DataFrame.  Without this guard, the .iloc[-1] call below crashes
     # with IndexError ("single positional indexer is out-of-bounds").
@@ -449,8 +413,24 @@ def generate_signals(
             f"consumed all {len(log_rets)} available rows"
         )
 
-    fast_ema = signal_log_rets.ewm(halflife=cfg.HALFLIFE_FAST).mean().iloc[-1].values
-    slow_ema = signal_log_rets.ewm(halflife=cfg.HALFLIFE_SLOW).mean().iloc[-1].values
+    if precomputed_fast_ema is None:
+        fast_ema = (
+            signal_log_rets.ewm(halflife=cfg.HALFLIFE_FAST)
+            .mean()
+            .iloc[-1]
+            .values
+        )
+    else:
+        fast_ema = np.asarray(precomputed_fast_ema, dtype=float)
+    if precomputed_slow_ema is None:
+        slow_ema = (
+            signal_log_rets.ewm(halflife=cfg.HALFLIFE_SLOW)
+            .mean()
+            .iloc[-1]
+            .values
+        )
+    else:
+        slow_ema = np.asarray(precomputed_slow_ema, dtype=float)
 
     raw_daily_momentum = 0.5 * fast_ema + 0.5 * slow_ema
 
@@ -463,7 +443,8 @@ def generate_signals(
             "selected": 0,
         }
 
-    history_pass = (signal_log_rets[active_symbols].tail(cfg.HISTORY_GATE).notna().sum(axis=0) >= cfg.HISTORY_GATE).values
+    history_tail = signal_log_rets.tail(cfg.HISTORY_GATE)[active_symbols]
+    history_pass = (history_tail.notna().sum(axis=0) >= cfg.HISTORY_GATE).values
     liquidity_pass = np.isfinite(adv_arr) & (adv_arr > 0)
     gate_pass_mask = history_pass & liquidity_pass
 
@@ -477,7 +458,7 @@ def generate_signals(
             "selected": 0,
         }
     mu_cross = np.nanmean(norm_src)
-    # FIX-MB-H-03: when gate_pass_mask is all-False, norm_src is the full
+    # When gate_pass_mask is all-False, norm_src is the full
     # unfiltered pool (illiquid + thin-history symbols), producing an
     # artificially large std_cross that inflates the continuity bonus beyond
     # CONTINUITY_MAX_SCALAR * CONTINUITY_DISPERSION_FLOOR.  Use the floor
@@ -495,7 +476,7 @@ def generate_signals(
 
     adj_scores[~gate_pass_mask] = -np.inf
 
-    # FIX-NEW-SIG-01: snapshot adj_scores here — after history/ADV gates have set
+    # Snapshot adj_scores here — after history/ADV gates have set
     # their -inf values but BEFORE the knife gate runs.  knife_hard_mask is then
     # computed as symbols that were finite in this snapshot but became -inf after
     # the knife loop, giving a precise count of knife-only removals that cannot
@@ -507,7 +488,7 @@ def generate_signals(
     _full_daily_vols = None
     _baseline_daily_vol = 0.01
 
-    # FIX-LAG-KNIFE: use signal_log_rets (lag-truncated) for the knife gate so
+    # Use signal_log_rets (lag-truncated) for the knife gate so
     # that when SIGNAL_LAG_DAYS > 0 the gate cannot see price data that is in
     # the future relative to the signal date.  Using raw log_rets here gave the
     # gate KNIFE_WINDOW bars of look-ahead (e.g. 20 days into the future when
@@ -540,7 +521,7 @@ def generate_signals(
     valid_mask = np.isfinite(adj_scores)
     # Initialise here so gate_counts can reference it even when the continuity
     # block is skipped (no prev_weights or no valid scores).
-    # NOTE (FIX-MB-SIG-01): When prev_weights is None (first scan),
+    # NOTE: When prev_weights is None (first scan),
     # knife_pre_bonus_suppress is all-zeros by design — no prior positions means
     # no continuity bonus to suppress.  Consequently knife_failed counts only
     # hard-gated symbols on the first scan; this is correct expected behaviour.
@@ -548,7 +529,7 @@ def generate_signals(
 
     if prev_weights and valid_mask.any():
         cap = cfg.CONTINUITY_MAX_SCALAR
-        # FIX-MB-DISPERSION: Scale the continuity bonus by the cross-sectional
+        # Scale the continuity bonus by the cross-sectional
         # return dispersion, clamped at CONTINUITY_DISPERSION_FLOOR. std_cross
         # was computed above from gate-passing symbols; using it here makes the
         # bonus proportional to how much spread exists in the momentum signal,
@@ -557,7 +538,7 @@ def generate_signals(
         # UltimateConfig was defined but never used, and tests that expected
         # dispersion-scaled bonus values would fail.
         dispersion_floor = cfg.CONTINUITY_DISPERSION_FLOOR
-        # FIX-DISPERSION-SCALE: Scales the bonus UP in high-dispersion markets,
+        # Scales the bonus up in high-dispersion markets,
         # capping at 1.0. In low-dispersion markets (std_cross < floor), the
         # bonus is proportionally reduced.
         dispersion_scale = min(1.0, std_cross / max(dispersion_floor, 1e-12))
@@ -581,7 +562,7 @@ def generate_signals(
                     knife_pre_bonus_suppress[i] = True
 
         _max_win = max(activity_window, stale_sessions)
-        _recent_window_df = signal_log_rets[active_symbols].tail(_max_win)
+        _recent_window_df = signal_log_rets.tail(_max_win)[active_symbols]
         # --- Vectorized continuity bonus (replaces serial for-loop) ---
         stale_rets_full = _recent_window_df.tail(stale_sessions)
         # is_stale: all stale_sessions rows are present, non-NaN, and flat
@@ -620,7 +601,7 @@ def generate_signals(
 
     _adj_scores_post_knife = adj_scores.copy()
 
-    # FIX-NAN-ARGSORT: replace any residual NaN in adj_scores with -inf before
+    # Replace any residual NaN in adj_scores with -inf before
     # sorting.  NumPy places NaN at the END of an argsort result (highest indices),
     # so NaN values would occupy top-N slots and be silently dropped by the
     # adj_scores[idx] > -np.inf guard — each NaN steals a slot from a legitimate
@@ -643,12 +624,12 @@ def generate_signals(
     n_total      = len(active_symbols)
     n_hist_fail  = int(np.sum(~history_pass))
     n_liq_fail   = int(np.sum(history_pass & ~liquidity_pass))
-    # FIX-MB2-GATETOCTOU: knife_failed now counts both hard-gated symbols
+    # knife_failed counts both hard-gated symbols
     # (adj_scores set to -inf by the falling-knife loop) AND softly-suppressed
     # symbols (knife_pre_bonus_suppress, which blocks the continuity bonus but
     # does NOT set adj_scores to -inf). Previously only the -inf group was
     # counted, understating knife gate removals in the diagnostic log.
-    # FIX-NEW-SIG-01: knife_hard_mask is derived from _adj_scores_pre_knife
+    # knife_hard_mask is derived from _adj_scores_pre_knife
     # (finite before knife gate) vs final adj_scores (now -inf), not from
     # gate_pass_mask & (adj_scores == -inf) which would absorb history/ADV
     # failures that also happen to share the -inf sentinel value.
@@ -657,7 +638,7 @@ def generate_signals(
     n_knife_fail = int(np.sum(knife_hard_mask | knife_soft_mask))
     n_selected   = len(selected_indices)
 
-    # FIX-MB-GATENAMES: Keys renamed with "_failed" suffix to be unambiguous.
+    # Keys use a "_failed" suffix to be unambiguous.
     # Each value is the count of symbols REMOVED by that gate, not passed.
     # Callers logging "history_failed: N" should read "N symbols removed by history gate".
     gate_counts = {

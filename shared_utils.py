@@ -46,7 +46,7 @@ def normalize_ns_ticker(sym: str) -> str:
     if sym is None:
         return ""
     symbol = str(sym).strip().upper()
-    if not symbol or symbol in _NULL_LIKE_SYMBOLS:
+    if not symbol:
         return ""
     if symbol.startswith("^"):
         return symbol
@@ -54,7 +54,7 @@ def normalize_ns_ticker(sym: str) -> str:
         if symbol.endswith(sfx):
             symbol = symbol[: -len(sfx)]
             break
-    if not symbol:
+    if not symbol or symbol in _NULL_LIKE_SYMBOLS:
         return ""
     return f"{symbol}.NS"
 

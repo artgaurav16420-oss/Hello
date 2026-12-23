@@ -4,33 +4,9 @@ data_cache.py — Persistent Atomic Downloader v11.49
 Robustly manages downloading, parsing, and persisting yfinance data.
 
 Callers must invoke configure_data_cache() before using module functions.
-
-BUG FIXES (murder board):
-- FIX-MB-GROWWADJ: GrowwProvider._build_adj_close_from_batches uses only ffill
-  (no bfill) when aligning the adjustment ratio, preventing look-ahead
-  contamination across holiday gaps.
-- FIX-MB-GROWW429: GrowwProvider._fetch_candles_chunk returns _RATE_LIMITED
-  sentinel on HTTP 429, enabling exponential backoff in the outer loop.
-- FIX-MB-DC-02: _fetch_full_history now caps consecutive rate-limit retries at
-  _MAX_RATE_LIMIT_RETRIES (5). After the cap is hit, a warning is logged and the
-  history fetch aborts for that symbol rather than blocking indefinitely.
-- FIX-MB-DC-01: _recover_from_stale_cache now updates the manifest entry for
-  successfully recovered symbols so that subsequent load_or_fetch calls do not
-  repeatedly trigger download attempts for stale-but-available parquets.
-- BUG-FIX-FALLBACK: _process_chunk now returns the set of validated-and-saved
-  tickers. The fallback chain uses this ground-truth set instead of raw column
-  presence, so NaN-only provider responses no longer block SecondaryProvider.
-- BUG-FIX-DOTENV-DC: shared load_dotenv_safe() strips inline comments before
-  removing quotes, and is used across cache/optimizer/fallback modules.
-- BUG-FIX-MANIFEST-IO: _save_manifest moved outside the for-chunk loop;
-  one write per load_or_fetch call instead of one per chunk.
-- BUG-FIX-FILLNA: GrowwProvider._build_adj_close_from_batches replaces
-  fillna(1.0) on leading NaN ratio with bfill, preventing a price
-  discontinuity at the oldest known adjustment boundary.
-- BUG-FIX-STALE-RETRY: _recover_from_stale_cache now writes retry_after=tomorrow
-  to the manifest entry, and the staleness check honours this cooldown.  Previously
-  every run re-downloaded stale symbols, failed all providers, and recovered from
-  the stale cache again — an infinite hammer-and-recover loop.
+The cache keeps a manifest of download metadata, serialises writes atomically,
+and uses retry cooldowns plus stale-cache recovery to avoid repeated failing
+downloads for the same symbols.
 """
 
 from __future__ import annotations
@@ -39,6 +15,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
@@ -107,6 +84,17 @@ import pandas as pd
 import yfinance as yf
 
 logger = logging.getLogger(__name__)
+
+
+_API_KEY_QUERY_RE = re.compile(
+    r"([?&](?:apikey|api_key|token|access_token)=)[^&\s'\"]+",
+    re.IGNORECASE,
+)
+
+
+def _redact_secrets(text: object) -> str:
+    """Strip API key/token query values from text before logging it."""
+    return _API_KEY_QUERY_RE.sub(r"\1***", str(text))
 
 # Sentinel returned by _fetch_candles_chunk to signal rate-limit hit
 _RATE_LIMITED = object()
@@ -213,7 +201,6 @@ def configure_data_cache(
 
 _GROWW_BASE_URL           = "https://api.groww.in/v1"
 _GROWW_DAILY_INTERVAL     = 1440
-_GROWW_MAX_DAYS_PER_REQUEST = 1080
 _GROWW_CHUNK_DAYS         = 1080
 _GROWW_INDEX_PREFIXES     = ("^",)
 
@@ -223,7 +210,6 @@ def _ensure_cache_paths_configured() -> None:
     Ensure the global cache and manifest paths are initialized.
     Invokes configure_data_cache with default settings if not already configured.
     """
-    global _CACHE_CONFIGURED
     if not _CACHE_CONFIGURED:
         configure_data_cache()
 
@@ -290,10 +276,11 @@ class GrowwProvider(DataProvider):
     """
     Fetches daily OHLCV candles from the Groww API for NSE equity tickers.
 
-    FIX-MB-GROWWADJ: Only ffill applied when aligning adj ratio — no bfill.
-    FIX-MB-GROWW429: 429 returns _RATE_LIMITED sentinel for exponential backoff.
-    FIX-MB-DC-02: Exponential backoff capped at _MAX_RATE_LIMIT_RETRIES to
-      prevent indefinite blocking when a token is revoked or account suspended.
+    Adjustment-ratio alignment uses ffill only (no bfill) to avoid look-ahead
+    contamination. HTTP 429 responses return the _RATE_LIMITED sentinel so the
+    outer loop backs off exponentially, and consecutive rate-limit retries are
+    capped at _MAX_RATE_LIMIT_RETRIES to prevent indefinite blocking when a
+    token is revoked or an account is suspended.
 
     Recommended usage: `with GrowwProvider(...) as provider:` so HTTP sessions
     are always released deterministically.
@@ -316,7 +303,7 @@ class GrowwProvider(DataProvider):
         Close the persistent HTTP session and release pooled connections.
         Ensures sockets are returned to the OS promptly.
         """
-        # FIX-GROWW-SESSION-LEAK: close the session deterministically so pooled
+        # Close the session deterministically so pooled
         # sockets are released promptly in long-running processes/tests.
         if self._session is not None:
             self._session.close()
@@ -399,7 +386,7 @@ class GrowwProvider(DataProvider):
         """
         Fetch complete daily OHLCV history for groww_symbol over [start, end].
 
-        FIX-MB-DC-02: Caps consecutive rate-limit retries at _MAX_RATE_LIMIT_RETRIES.
+        Caps consecutive rate-limit retries at _MAX_RATE_LIMIT_RETRIES.
         When the cap is reached, logs a warning and aborts the fetch for this symbol
         rather than blocking indefinitely (e.g. when a token is revoked).
         """
@@ -530,7 +517,7 @@ class GrowwProvider(DataProvider):
         Back-adjust raw Groww Close using split/dividend metadata from a single
         yfinance call (auto_adjust=False, actions=True).
 
-        FIX-MB-GROWWADJ: Only ffill is applied when aligning ratio to Groww
+        Only ffill is applied when aligning ratio to Groww
         dates. bfill was removed because it propagates a future split ratio
         backward across holiday gaps (look-ahead contamination).
         """
@@ -550,9 +537,9 @@ class GrowwProvider(DataProvider):
             if ratio.empty:
                 return raw_close
 
-            # FIX-MB-GROWWADJ: ffill only (no future look-ahead) for dates
+            # ffill only (no future look-ahead) for dates
             # AFTER the first known ratio bar.
-            # BUG-FIX-FILLNA: replace fillna(1.0) with bfill limited to the
+            # Replace fillna(1.0) with bfill limited to the
             # leading-NaN region only (dates BEFORE the first known ratio bar).
             # fillna(1.0) caused a price discontinuity: if YFinance ratio data
             # starts in 2018 but Groww data goes back to 2015, and a 10:1 split
@@ -564,7 +551,7 @@ class GrowwProvider(DataProvider):
             # the entire series.  This is safe because no future information is
             # used — we are filling BACKWARD from the oldest known data point.
             ratio_reindexed = ratio.reindex(raw_close.index)
-            # FIX-BFILL-SCOPE: limit bfill strictly to the leading-NaN region
+            # Limit bfill strictly to the leading-NaN region
             # (dates before the first known ratio bar).  The previous
             # ratio_reindexed.ffill().bfill() applied bfill unconditionally
             # across the entire series, which would fill trailing NaN dates
@@ -826,7 +813,11 @@ class SecondaryProvider(DataProvider):
                 frame = self._download_single(av_symbol, self.api_key, start=start, end=end)
                 last_call_ts = time.time()
             except Exception as exc:
-                logger.warning("[Cache][Fallback] %s fetch failed: %s", ticker, exc)
+                logger.warning(
+                    "[Cache][Fallback] %s fetch failed: %s",
+                    ticker,
+                    _redact_secrets(exc),
+                )
                 frame = None
 
             if frame is None:
@@ -837,7 +828,7 @@ class SecondaryProvider(DataProvider):
         if not ticker_frames:
             return None
 
-        # BUG-FIX-MULTIINDEX: The previous bypass returned a flat DataFrame
+        # The previous bypass returned a flat DataFrame
         # when exactly one ticker succeeded from a multi-symbol chunk.
         # _extract_ticker_frame received is_single_request=False (because the
         # original chunk had >1 symbol), expected a MultiIndex, found none,
@@ -928,8 +919,12 @@ def _normalize_history_index(df: pd.DataFrame) -> pd.DataFrame:
     if not isinstance(out.index, pd.DatetimeIndex):
         try:
             out.index = pd.to_datetime(out.index, utc=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "[Cache] Failed to convert non-date index to DatetimeIndex; "
+                "leaving index unconverted: %s",
+                exc,
+            )
 
     if isinstance(out.index, pd.DatetimeIndex):
         if out.index.tz is not None:
@@ -1042,7 +1037,7 @@ def _save_manifest(manifest_data: dict) -> None:
     try:
         with temp_file.open("w", encoding="utf-8") as file:
             json.dump(manifest_data, file, indent=2)
-            # FIX-BUG-12: flush userspace buffer then fsync to kernel before the
+            # Flush userspace buffer then fsync to kernel before the
             # atomic rename.  Without this a crash between write() and rename()
             # can leave a zero-byte or partially-written manifest.  Matches the
             # hardened pattern already used in save_portfolio_state().
@@ -1051,18 +1046,6 @@ def _save_manifest(manifest_data: dict) -> None:
         temp_file.replace(MANIFEST_FILE)
     except Exception as exc:
         logger.error("[Cache] Failed to save manifest: %s", exc, exc_info=True)
-
-
-def invalidate_cache() -> None:
-    """Delete the manifest file to force a full re-download of all cached symbols on next run."""
-    _ensure_cache_paths_configured()
-    assert MANIFEST_FILE is not None
-    if MANIFEST_FILE.exists():
-        try:
-            MANIFEST_FILE.unlink()
-            logger.info("[Cache] Market data cache invalidated.")
-        except OSError as e:
-            logger.error("[Cache] Failed to invalidate cache: %s", e, exc_info=True)
 
 
 def _minimum_history_rows(cfg: Any) -> int:
@@ -1398,7 +1381,7 @@ def load_or_fetch(
 
         is_stale     = entry.get("last_date", "") < latest_bday
         missing_file = not parquet_path.exists()
-        # BUG-FIX-STALE-RETRY: honour retry_after cooldown set by
+        # Honour the retry_after cooldown set by
         # _recover_from_stale_cache.  Without this, a symbol whose providers
         # all failed would be re-downloaded (and fail again) on every single
         # run, causing infinite hammer-and-recover cycles.
@@ -1443,7 +1426,7 @@ def load_or_fetch(
                         raw_data = None
 
                     if raw_data is not None and not raw_data.empty:
-                        # BUG-FIX-FALLBACK: use validated-and-saved tickers from
+                        # Use validated-and-saved tickers from
                         # _process_chunk, not raw column presence.  A provider that
                         # returns a column full of NaN values causes that ticker to
                         # appear in raw column names but fail _is_valid_dataframe
@@ -1468,7 +1451,7 @@ def load_or_fetch(
                         raw_data = None
                         continue
 
-                # FIX-BUG-8: guard recovery on whether `chunk` still has unresolved
+                # Guard recovery on whether `chunk` still has unresolved
                 # tickers, not on the state of `raw_data`.  The old check
                 #   `if raw_data is None or raw_data.empty`
                 # missed the case where the last provider returned a non-empty
@@ -1493,7 +1476,7 @@ def load_or_fetch(
                         recovered = _recover_from_stale_cache(unresolved_after_retry, entries, market_data, cfg=cfg)
                         updated_tickers.update(recovered)
 
-            # BUG-FIX-MANIFEST-IO: save manifest once after ALL chunks complete,
+            # Save manifest once after ALL chunks complete,
             # not once per chunk. Previously 300 tickers (4 chunks) triggered 4
             # full JSON serialisations and atomic renames. One write is sufficient
             # because the manifest is only read at startup and the per-chunk
@@ -1508,7 +1491,7 @@ def load_or_fetch(
             if callable(close_fn):
                 close_fn()
 
-    # FIX-BUG-10: only clip data at required_end, not at a computed start bound.
+    # Only clip data at required_end, not at a computed start bound.
     # The old logic computed effective_start = min(df.index[0], padded_start_ts):
     # when cached data predates padded_start (df.index[0] < padded_start_ts),
     # effective_start correctly equals df.index[0] and the slice is harmless.
@@ -1536,7 +1519,7 @@ def _process_chunk(
 ) -> set:
     """Process a downloaded chunk and return the set of successfully saved tickers.
 
-    BUG-FIX-FALLBACK: Previously returned None, so the caller inferred served
+    Previously this returned None, so the caller inferred served
     tickers from raw column names — which includes NaN-only columns that pass
     the column-presence check but fail _is_valid_dataframe.  Those tickers were
     added to `served`, blocking the SecondaryProvider fallback even though no
@@ -1552,7 +1535,7 @@ def _process_chunk(
         try:
             df = _extract_ticker_frame(raw_data, ticker, is_single_request=(len(chunk) == 1))
             if df is None or df.empty:
-                # FIX-NEW-DC-02: log at WARNING rather than silently skipping so
+                # Log at WARNING rather than silently skipping so
                 # callers can distinguish a provider returning no data for a ticker
                 # (possible fetch failure) from a ticker genuinely absent in the
                 # response.  Silent skips make it impossible to diagnose partial
@@ -1629,7 +1612,7 @@ def _recover_from_stale_cache(
     """
     Load stale-but-present parquets as a fallback when all providers fail.
 
-    FIX-MB-DC-01: Update the manifest entry for each successfully recovered
+    Update the manifest entry for each successfully recovered
     symbol so that subsequent load_or_fetch calls see a valid (if stale) entry
     and do not repeatedly trigger download attempts. The last_date is preserved
     from the parquet itself rather than being set to today, so the entry
@@ -1650,10 +1633,10 @@ def _recover_from_stale_cache(
             recovered += 1
             recovered_symbols.append(ticker)
 
-            # FIX-MB-DC-01: update manifest with the actual last_date from the
+            # Update manifest with the actual last_date from the
             # parquet so subsequent calls don't re-trigger downloads on every run.
             existing = entries.get(ticker, {})
-            # BUG-FIX-STALE-RETRY: set retry_after to tomorrow so the
+            # Set retry_after to tomorrow so the
             # staleness check does not re-trigger a download on every run.
             # Previously last_date was preserved as the parquet's actual last
             # date, which is always < latest_bday, so is_stale was always True
@@ -1702,17 +1685,3 @@ def _recover_from_stale_cache(
             missing, chunk[0],
         )
     return set(recovered_symbols)
-
-
-def get_cache_summary() -> dict:
-    """Retrieve metadata about the current cache state for diagnostic dashboarding."""
-    manifest = _load_manifest()
-    entries  = manifest.get("entries", {})
-    groww_token = os.getenv("GROWW_API_TOKEN", "").strip()
-    return {
-        "total_symbols":     len(entries),
-        "schema_version":    manifest.get("schema_version", 1),
-        "suspended_symbols": sum(1 for v in entries.values() if v.get("suspended")),
-        "stale_recovered":   sum(1 for v in entries.values() if v.get("stale_recovery")),
-        "groww_enabled":     bool(groww_token),
-    }

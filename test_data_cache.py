@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import os
+import osqp_preimport  # noqa: F401 # MUST be first to prevent Windows Access Violation
+
 import pandas as pd
 import pytest
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import data_cache
@@ -16,7 +16,7 @@ class MockDataProvider(DataProvider):
     def __init__(self, data_frames: dict[str, pd.DataFrame], should_fail=False):
         self.data_frames = data_frames
         self.should_fail = should_fail
-        self.download_calls = []
+        self.download_calls: list[dict] = []
 
     def download(self, tickers: list[str], start: str, end: str) -> pd.DataFrame | None:
         self.download_calls.append({"tickers": tickers, "start": start, "end": end})
@@ -32,7 +32,7 @@ class MockDataProvider(DataProvider):
                     df.columns = pd.MultiIndex.from_product([[ticker], df.columns])
                     combined_df = pd.concat([combined_df, df], axis=1)
             return combined_df if not combined_df.empty else None
-        else: # Single ticker request
+        else:  # Single ticker request
             ticker = tickers[0]
             if ticker in self.data_frames:
                 return self.data_frames[ticker].copy()
@@ -92,7 +92,7 @@ class TestDataCache:
         result1 = data_cache.load_or_fetch(
             tickers=[ticker],
             required_start="2024-07-01",
-            required_end=self.mock_latest_bday, # Match required_end to fresh_data's end
+            required_end=self.mock_latest_bday,  # Match required_end to fresh_data's end
             cfg=self.mock_cfg
         )
 
@@ -109,17 +109,17 @@ class TestDataCache:
         result2 = data_cache.load_or_fetch(
             tickers=[ticker],
             required_start="2024-07-01",
-            required_end=self.mock_latest_bday, # Match required_end to fresh_data's end
+            required_end=self.mock_latest_bday,  # Match required_end to fresh_data's end
             cfg=self.mock_cfg
         )
 
         assert ticker in result2
         pd.testing.assert_frame_equal(result2[ticker], fresh_data)
-        assert len(mock_provider.download_calls) == 0 # No new download calls
+        assert len(mock_provider.download_calls) == 0  # No new download calls
 
     def test_load_or_fetch_refreshes_stale_data(self, monkeypatch):
         ticker = "STALE.NS"
-        stale_data = self.create_dummy_df("2024-07-01", "2024-07-10") # Older than mock_latest_bday
+        stale_data = self.create_dummy_df("2024-07-01", "2024-07-10")  # Older than mock_latest_bday
         updated_data = self.create_dummy_df("2024-07-01", "2024-07-19")
         # Normalize updated_data so it matches the output of data_cache functions
         expected_updated_data = data_cache._ensure_price_columns(data_cache._normalize_history_index(updated_data.copy()))
@@ -146,15 +146,14 @@ class TestDataCache:
 
         assert ticker in result
         pd.testing.assert_frame_equal(result[ticker], expected_updated_data)
-        assert len(mock_provider.download_calls) == 1 # Should trigger a re-download
-        assert self.mock_manifest_data["entries"][ticker]["last_date"] == "2024-07-19" # Manifest updated
+        assert len(mock_provider.download_calls) == 1  # Should trigger a re-download
+        assert self.mock_manifest_data["entries"][ticker]["last_date"] == "2024-07-19"  # Manifest updated
 
     def test_load_or_fetch_downloads_new_data(self, monkeypatch):
         ticker = "NEW.NS"
         new_data = self.create_dummy_df("2024-07-01", "2024-07-19")
         # Normalize new_data so it matches the output of data_cache functions
         expected_new_data = data_cache._ensure_price_columns(data_cache._normalize_history_index(new_data.copy()))
-
 
         # Ensure no cache file or manifest entry exists
         assert not (self.temp_cache_dir / f"{ticker}.parquet").exists()
@@ -178,15 +177,13 @@ class TestDataCache:
 
     def test_load_or_fetch_force_refresh_bypasses_cache(self, monkeypatch):
         ticker = "FORCE.NS"
-        cached_data = self.create_dummy_df("2024-07-01", "2024-07-19") # Fresh data
+        cached_data = self.create_dummy_df("2024-07-01", "2024-07-19")  # Fresh data
         new_data_on_refresh = self.create_dummy_df("2024-07-01", "2024-07-20")
-        # Normalize new_data_on_refresh so it matches the output of data_cache functions
-        expected_new_data_on_refresh = data_cache._ensure_price_columns(data_cache._normalize_history_index(new_data_on_refresh.copy()))
 
         # Manually create a fresh cache file and manifest entry
         cached_data.to_parquet(self.temp_cache_dir / f"{ticker}.parquet")
         self.mock_manifest_data["entries"][ticker] = {
-            "last_date": "2024-07-19", # Not stale
+            "last_date": "2024-07-19",  # Not stale
             "fetched_at": "2024-07-19T00:00:00+05:30",
             "rows": len(cached_data),
             "suspended": False,
@@ -200,14 +197,14 @@ class TestDataCache:
             tickers=[ticker],
             required_start="2024-07-01",
             required_end="2024-07-20",
-            force_refresh=True, # Force refresh
+            force_refresh=True,  # Force refresh
             cfg=self.mock_cfg
         )
 
         assert ticker in result
         pd.testing.assert_frame_equal(result[ticker], new_data_on_refresh.loc[:"2024-07-20"])
-        assert len(mock_provider.download_calls) == 1 # Should re-download
-        assert self.mock_manifest_data["entries"][ticker]["last_date"] == "2024-07-20" # Manifest updated
+        assert len(mock_provider.download_calls) == 1  # Should re-download
+        assert self.mock_manifest_data["entries"][ticker]["last_date"] == "2024-07-20"  # Manifest updated
 
     def test_load_or_fetch_re_downloads_corrupted_cache(self, monkeypatch):
         ticker = "CORRUPT.NS"
@@ -240,10 +237,48 @@ class TestDataCache:
 
         assert ticker in result
         pd.testing.assert_frame_equal(result[ticker], expected_good_data)
-        assert len(mock_provider.download_calls) == 1 # Should re-download due to corruption
+        assert len(mock_provider.download_calls) == 1  # Should re-download due to corruption
         # Verify the corrupted file was replaced with valid data
         re_read_df = pd.read_parquet(corrupted_path)
         # Normalize the re-read data before comparison
         re_read_df_normalized = data_cache._ensure_price_columns(data_cache._normalize_history_index(re_read_df.copy()))
         pd.testing.assert_frame_equal(re_read_df_normalized, expected_good_data)
         assert self.mock_manifest_data["entries"][ticker]["last_date"] == "2024-07-19"
+
+
+def test_normalize_history_index_warns_on_unparseable_index(caplog):
+    import logging
+
+    df = pd.DataFrame({"Close": [1.0]}, index=["not-a-date"])
+    with caplog.at_level(logging.WARNING):
+        out = data_cache._normalize_history_index(df)
+
+    assert list(out.index) == ["not-a-date"]
+    assert "Failed to convert non-date index" in caplog.text
+
+
+def test_secondary_provider_redacts_api_key_from_error_logs(monkeypatch, caplog):
+    import logging
+    import requests
+
+    class _FailingResponse:
+        def raise_for_status(self):
+            raise requests.HTTPError(
+                "500 Server Error for url: "
+                "https://www.alphavantage.co/query?"
+                "function=TIME_SERIES_DAILY_ADJUSTED&apikey=SECRETKEY123"
+            )
+
+    monkeypatch.setenv("FALLBACK_API_KEY", "SECRETKEY123")
+    monkeypatch.setenv("FALLBACK_MIN_INTERVAL_SEC", "0")
+    monkeypatch.setattr(
+        data_cache.requests, "get", lambda *args, **kwargs: _FailingResponse()
+    )
+
+    provider = data_cache.SecondaryProvider()
+    with caplog.at_level(logging.WARNING):
+        result = provider.download(["AAA.NS"], "2024-01-01", "2024-12-31")
+
+    assert result is None
+    assert "SECRETKEY123" not in caplog.text
+    assert "apikey=***" in caplog.text

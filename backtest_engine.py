@@ -3,42 +3,6 @@ backtest_engine.py — Deterministic Walk-Forward Engine v11.48
 =============================================================
 Weekly rebalance cadence with full equity ledger, CVaR risk management,
 and sector-diversified portfolio construction.
-
-BUG FIXES (murder board):
-- FIX-MB-SNAP: Custom-universe branch now applies the same holiday-snap
-  re-keying as the parquet branch.
-- FIX-MB-ADVDTYPE: _build_adv_vector uses np.issubdtype(pos.dtype, np.bool_).
-- FIX-MB-HITRATE: _compute_metrics hit-rate calculation correctly handles
-  unmatched sell shares.
-- FIX-MB2-SORTEDUNIV: union_universe is sorted before indexing matrices.
-- FIX-MB-BE-01: run_backtest now uses the warmup start date returned by
-  _compute_warmup_start when building matrices from scratch, ensuring that
-  standalone backtest calls get the full required warm-up history.
-- FIX-MB-BE-02: build_precomputed_matrices returns column is now derived from
-  the same series used for close (valuation_series) rather than always using
-  close_adj. When AUTO_ADJUST_PRICES=False, signals and execution prices are
-  now consistent.
-- FIX-MB-BE-03: _compute_metrics CAGR now uses elapsed calendar time instead
-  of a bar-count proxy, eliminating the prior off-by-one overstatement and
-  making annualisation consistent across irregular trading calendars.
-- FIX-MB-C-02: run_backtest now slices precomputed_matrices to [warmup_start,
-  end_date] on the time axis before handing them to BacktestEngine.run.
-  Previously any caller that pre-built a full TRAIN_START→TEST_END matrix
-  gave signal generation look-ahead access to data beyond end_date.
-- FIX-MB-H-02: _repair_suspension_gaps refactored to process all gaps against
-  the original df before concatenating, eliminating incremental-frame
-  contamination across multiple gaps and ensuring each gap's noise array is
-  deterministically length-consistent with its seed.
-- FIX-MB-M-01: _compute_metrics non-datetime turnover fallback now clamps
-  years to at least 1/252 to prevent near-zero values from inflating
-  annualised turnover by orders of magnitude in short test series.
-- FIX-MB-M-04: Holiday-snap collision logging elevated from DEBUG to WARNING.
-- FIX-MB-M-05: turnover metric documentation now explicitly states that
-  1.0 turnover = one annualized full-portfolio round-trip, matching the
-  optimizer friction model.
-- BUG-FIX-FRAC-SLIP: Fractional share liquidations on stock splits now deduct
-  one-way slippage from the cash credit, matching the treatment of all other
-  sell-side transactions.
 """
 
 from __future__ import annotations
@@ -65,10 +29,10 @@ from momentum_engine import (
     Trade,
     activate_override_on_stress,
     absent_symbol_effective_price,
-    _get_adaptive_cvar_min_obs,
+    get_adaptive_cvar_min_obs,
     RebalanceContext,
     run_rebalance_pipeline,
-    _build_sector_labels as _me_build_sector_labels,
+    build_sector_labels,
 )
 from signals import (
     generate_signals,
@@ -178,7 +142,7 @@ class BacktestEngine:
         universe_by_rebalance_date: Optional[Dict[pd.Timestamp, set[str]]] = None,
         log_rets_arr: Optional[np.ndarray] = None,
     ) -> pd.DataFrame:
-        # FIX-BE-STATE-RESET: BacktestEngine instances can be reused across
+        # BacktestEngine instances can be reused across
         # runs; without clearing per-run buffers, equity/trade/rebalance state
         # accumulates and contaminates subsequent outputs.
         """
@@ -227,6 +191,30 @@ class BacktestEngine:
         active_idx = {sym: i for i, sym in enumerate(symbols)}
         pending_splits: Dict[str, float] = {}
 
+        # Pre-compute the fast/slow causal EWMA matrices once per run.  Each
+        # rebalance then reads the row corresponding to its lag-truncated
+        # signal date instead of recomputing full-history EWMA per call.
+        fast_ema_all = None
+        slow_ema_all = None
+        if (
+            rebal_set
+            and isinstance(log_rets_arr, np.ndarray)
+            and log_rets_arr.ndim == 2
+            and log_rets_arr.shape[1] == len(symbols)
+            and log_rets_arr.shape[0] > 0
+        ):
+            _log_rets_frame = pd.DataFrame(log_rets_arr, columns=symbols)
+            fast_ema_all = (
+                _log_rets_frame.ewm(halflife=self.engine.cfg.HALFLIFE_FAST)
+                .mean()
+                .to_numpy()
+            )
+            slow_ema_all = (
+                _log_rets_frame.ewm(halflife=self.engine.cfg.HALFLIFE_SLOW)
+                .mean()
+                .to_numpy()
+            )
+
         for date in close.index:
             if date < start_dt or date > end_dt:
                 continue
@@ -265,10 +253,9 @@ class BacktestEngine:
                         )
                         continue
                     if price_now > 0 and fractional_shares > 0:
-                        # BUG-FIX-FRAC-SLIP: deduct one-way slippage on the
-                        # fractional-share liquidation.  Previously the cash
-                        # credit was at the raw price with zero transaction cost,
-                        # slightly overstating CAGR in split-heavy environments.
+                        # Deduct one-way slippage on the
+                        # fractional-share liquidation so the cash credit matches
+                        # the treatment of all other sell-side transactions.
                         _frac_slip_rate = (
                             (self.engine.cfg.ROUND_TRIP_SLIPPAGE_BPS / 2) / 10_000
                         )
@@ -292,7 +279,7 @@ class BacktestEngine:
                         self.state.entry_prices[sym] = round(float(price_now), 4)
                     pending_splits.pop(sym, None)
 
-            # BUG-BE-06: Rebalance runs before dividend sweep so T+0 reinvestment
+            # Rebalance runs before dividend sweep so T+0 reinvestment
             # is prevented. Dividends are credited to cash before record_eod, so
             # same-day equity includes the dividend cash.
             if date in rebal_set:
@@ -304,6 +291,7 @@ class BacktestEngine:
                         pd.Timestamp(date)
                     ),
                     date_pos=date_pos, log_rets_arr=log_rets_arr,
+                    fast_ema_all=fast_ema_all, slow_ema_all=slow_ema_all,
                 )
 
             if (
@@ -452,7 +440,7 @@ class BacktestEngine:
         sel_idx: List[int] = []
 
         try:
-            raw_daily, adj_scores, sel_idx, _gate_counts = generate_signals(
+            raw_daily, _adj_scores, sel_idx, _gate_counts = generate_signals(
                 hist_log_rets,
                 adv_vector,
                 cfg,
@@ -470,7 +458,7 @@ class BacktestEngine:
 
         if sel_idx:
             sel_syms = [active_symbols[i] for i in sel_idx]
-            sector_labels = _build_sector_labels(sel_syms, sector_map)
+            sector_labels = build_sector_labels(sel_syms, sector_map)
             prev_weights = np.array(
                 [prev_w_dict.get(sym, 0.0) for sym in active_symbols]
             )
@@ -678,6 +666,8 @@ class BacktestEngine:
         member_universe: Optional[set[str]] = None,
         date_pos: Optional[int] = None,
         log_rets_arr: Optional[np.ndarray] = None,
+        fast_ema_all: Optional[np.ndarray] = None,
+        slow_ema_all: Optional[np.ndarray] = None,
     ) -> None:
         cfg = self.engine.cfg
 
@@ -711,13 +701,52 @@ class BacktestEngine:
         active_col_indices = np.array(
             [col_to_idx[sym] for sym in active_symbols], dtype=int
         )
+        hist_rows = prev_idx + 1
+        tail_window = _log_rets_tail_window(cfg)
+        start_row = max(0, hist_rows - tail_window)
         hist_log_rets = pd.DataFrame(
-            log_rets_arr[:prev_idx + 1, active_col_indices],
-            index=returns.index[:prev_idx + 1],
+            log_rets_arr[start_row:hist_rows, active_col_indices],
+            index=returns.index[start_row:hist_rows],
             columns=active_symbols,
         )
 
-        adv_vector, close_notional = _build_adv_vector(
+        signal_lag_days = max(int(getattr(cfg, "SIGNAL_LAG_DAYS", 0)), 0)
+        if signal_lag_days > 0 and hist_rows >= signal_lag_days:
+            signal_last_row = (
+                prev_idx - signal_lag_days
+                if hist_rows > signal_lag_days else None
+            )
+        else:
+            signal_last_row = prev_idx
+        precomputed_fast_ema = None
+        precomputed_slow_ema = None
+        if signal_last_row is not None:
+            if fast_ema_all is not None and slow_ema_all is not None:
+                precomputed_fast_ema = fast_ema_all[
+                    signal_last_row, active_col_indices
+                ]
+                precomputed_slow_ema = slow_ema_all[
+                    signal_last_row, active_col_indices
+                ]
+            else:
+                signal_hist = log_rets_arr[
+                    : signal_last_row + 1, active_col_indices
+                ]
+                signal_frame = pd.DataFrame(signal_hist)
+                precomputed_fast_ema = (
+                    signal_frame.ewm(halflife=cfg.HALFLIFE_FAST)
+                    .mean()
+                    .iloc[-1]
+                    .to_numpy()
+                )
+                precomputed_slow_ema = (
+                    signal_frame.ewm(halflife=cfg.HALFLIFE_SLOW)
+                    .mean()
+                    .iloc[-1]
+                    .to_numpy()
+                )
+
+        adv_vector, close_notional = build_adv_vector(
             active_symbols, close, volume, date, cfg=cfg, return_notional=True
         )
 
@@ -748,7 +777,7 @@ class BacktestEngine:
             idx_slice, cfg=cfg, universe_close_hist=close.loc[:signal_date]
         )
 
-        adaptive_cvar_min_obs = _get_adaptive_cvar_min_obs(cfg)
+        adaptive_cvar_min_obs = get_adaptive_cvar_min_obs(cfg)
         if len(self.state.equity_hist) >= adaptive_cvar_min_obs:
             realised_cvar = self.state.realised_cvar(cfg=cfg)
         else:
@@ -770,13 +799,19 @@ class BacktestEngine:
             prev_weights=self._build_prev_weights(active_symbols, pv),
             regime_score=regime_score,
             gross_exposure=gross_exposure,
-            sector_labels=_me_build_sector_labels(active_symbols, sector_map),
+            sector_labels=build_sector_labels(active_symbols, sector_map),
             cfg=cfg,
             state=self.state,
             rebalance_date=date,
             engine=self.engine,
             trade_log=self.trades,
             first_day_exclude_mask=first_day_mask if first_day_mask.any() else None,
+            precomputed_fast_ema=precomputed_fast_ema,
+            precomputed_slow_ema=precomputed_slow_ema,
+            log_rets_full_arr=log_rets_arr,
+            log_rets_full_index=returns.index,
+            log_rets_full_columns=list(close.columns),
+            log_rets_full_end=hist_rows,
         )
         result = run_rebalance_pipeline(ctx)
 
@@ -795,7 +830,33 @@ class BacktestEngine:
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
-def _compute_warmup_start(start_date: str, cfg: UltimateConfig) -> str:
+def _log_rets_tail_window(cfg: UltimateConfig) -> int:
+    """Return the trailing history rows required by all log-return consumers.
+
+    Signal gating uses tail windows after SIGNAL_LAG_DAYS truncation (history
+    gate, knife window, 126-day vol lookback, continuity lookbacks), while CVaR
+    and ghost-volatility code read trailing CVAR_LOOKBACK/GHOST_VOL_LOOKBACK
+    rows.  When the EWMA is pre-computed, no full-history signal matrix is
+    needed beyond these windows.
+    """
+    lag = max(int(getattr(cfg, "SIGNAL_LAG_DAYS", 0)), 0)
+    history_gate = int(getattr(cfg, "HISTORY_GATE", 0))
+    knife_window = int(getattr(cfg, "KNIFE_WINDOW", 0))
+    activity_window = int(getattr(cfg, "CONTINUITY_ACTIVITY_WINDOW", 0))
+    stale_sessions = int(getattr(cfg, "CONTINUITY_STALE_SESSIONS", 0))
+    cvar_lookback = int(getattr(cfg, "CVAR_LOOKBACK", 0))
+    vol_window = max(5, int(getattr(cfg, "GHOST_VOL_LOOKBACK", 20)))
+    signal_need = max(
+        history_gate,
+        knife_window,
+        126,
+        max(activity_window, stale_sessions),
+        1,
+    )
+    return lag + max(signal_need, cvar_lookback, vol_window)
+
+
+def compute_warmup_start(start_date: str, cfg: UltimateConfig) -> str:
     """
     Compute the date to start fetching data from to satisfy warm-up requirements.
     Calculates the maximum lookback needed for CVaR, momentum, and regime scores.
@@ -833,7 +894,7 @@ def _build_prev_weights(
     """
     Compute previous portfolio weights from current share counts and prices.
 
-    FIX-MB2-PREVWGT: Ghost positions use haircut-adjusted price for both
+    Ghost positions use haircut-adjusted price for both
     numerator and denominator, preventing overstated ghost weights.
     """
     result: Dict[str, float] = {}
@@ -866,7 +927,7 @@ def _build_prev_weights(
     return result
 
 
-def _build_adv_vector(
+def build_adv_vector(
     symbols: List[str],
     close: pd.DataFrame,
     volume: pd.DataFrame,
@@ -912,7 +973,7 @@ def _build_adv_vector(
             if pos > 0:
                 signal_date = idx[pos - 1]
             else:
-                # FIX-NEW-BE-05: date is the first entry in the volume index, so
+                # date is the first entry in the volume index, so
                 # there is no prior bar to use as the ADV signal date.
                 signal_date = None
                 logger.warning(
@@ -925,6 +986,9 @@ def _build_adv_vector(
     close_notional = pd.DataFrame(index=notional_idx)
     adv = np.zeros(len(symbols), dtype=float)
     if signal_date is not None:
+        adv_lookback = (
+            int(getattr(cfg, "ADV_LOOKBACK", 20)) if cfg is not None else 20
+        )
         close_sub = close.loc[:signal_date]
         volume_sub = volume.loc[:signal_date]
         common_cols = [
@@ -932,24 +996,35 @@ def _build_adv_vector(
             if s in close_sub.columns and s in volume_sub.columns
         ]
         if common_cols:
-            close_slice = close_sub[common_cols]
+            # ADV and _correct_adv_glitches consume only the trailing
+            # ADV_LOOKBACK rows, so multiply/clip that tail instead of the
+            # full pre-signal history.
+            close_slice = close_sub.iloc[-adv_lookback:][common_cols]
             volume_aligned = volume_sub[common_cols].reindex(close_slice.index)
             close_notional = (close_slice * volume_aligned).clip(lower=0)
-            adv_lookback = (
-                int(getattr(cfg, "ADV_LOOKBACK", 20)) if cfg is not None else 20
-            )
-            adv_vector = (
-                close_notional.iloc[-adv_lookback:]
-                .mean(axis=0, skipna=True)
-            )
+            adv_vector = close_notional.mean(axis=0, skipna=True)
             adv_fallback = (
                 float(getattr(cfg, "ADV_FALLBACK", 0.0))
                 if cfg is not None else 0.0
             )
+            full_volume_checked = close_slice.index.equals(close_sub.index)
             for i, sym in enumerate(symbols):
                 if sym in adv_vector.index:
                     val = float(adv_vector[sym])
                     all_volume_nan = bool(volume_aligned[sym].isna().all())
+                    if (
+                        all_volume_nan
+                        and adv_fallback > 0
+                        and not full_volume_checked
+                    ):
+                        # Keep the historical all-NaN fallback semantics over
+                        # the complete pre-signal volume history.
+                        all_volume_nan = bool(
+                            volume_sub[sym]
+                            .reindex(close_sub.index)
+                            .isna()
+                            .all()
+                        )
                     if all_volume_nan and adv_fallback > 0:
                         adv[i] = adv_fallback
                     elif np.isfinite(val):
@@ -975,33 +1050,6 @@ def _build_adv_vector(
     if return_notional:
         return adv_out, close_notional
     return adv_out
-
-
-def _build_sector_labels(
-    sel_syms: List[str], sector_map: Optional[dict]
-) -> Optional[np.ndarray]:
-    """
-    Map symbols to integer indices representing their respective sectors.
-    Used for sector concentration constraints in the optimizer.
-
-    Args:
-        sel_syms (List[str]): List of selected symbols for the optimizer.
-        sector_map (Optional[dict]): Dictionary mapping symbols to sectors.
-
-    Returns:
-        Optional[np.ndarray]: Integer array of sector labels, or None.
-    """
-    if not sector_map:
-        return None
-    known_sectors = sorted(
-        s for s in set(sector_map.get(sym, "Unknown") for sym in sel_syms)
-        if s != "Unknown"
-    )
-    sec_idx = {s: i for i, s in enumerate(known_sectors)}
-    return np.array(
-        [sec_idx.get(sector_map.get(sym, "Unknown"), -1) for sym in sel_syms],
-        dtype=int,
-    )
 
 
 def _ffill_price(state: PortfolioState, sym: str, cfg: UltimateConfig) -> float:
@@ -1160,7 +1208,7 @@ def _generate_synthetic_fill(
 def _repair_suspension_gaps(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
     """In-memory suspension simulation used only during backtest runtime.
 
-    FIX-MB-H-02: All gap fills are computed against the original df (before any
+    All gap fills are computed against the original df (before any
     synthetic rows are added), then all synthetic DataFrames are concatenated at
     once.
     """
@@ -1288,7 +1336,7 @@ def build_precomputed_matrices(
     if cfg is None:
         cfg = UltimateConfig()
 
-    # FIX-MB-BE-05: strip .NS suffix so caller-supplied symbols match.
+    # Strip .NS suffix so caller-supplied symbols match.
     target_symbols = {
         s[:-3] if s.endswith(".NS") else s for s in (symbols or set())
     }
@@ -1342,7 +1390,7 @@ def build_precomputed_matrices(
     splits_df = splits_df.reindex(shared_index).fillna(0.0)
     volume_df = volume_df.reindex(shared_index)
 
-    # FIX-MB-BE-02: returns derived from close (valuation_series).
+    # Returns are derived from the same series used for close (valuation_series).
     returns_base = close if not cfg.AUTO_ADJUST_PRICES else close_adj
 
     returns = returns_base.pct_change(fill_method=None).clip(lower=-0.99)
@@ -1540,7 +1588,13 @@ def _prepare_backtest_matrices(
             Returns:
                 pd.DataFrame: Re-indexed matrix with resolved columns.
             """
-            return pd.DataFrame({sym: _resolve_column(df, sym) for sym in selected}, index=df.index)
+            # Common case: every requested symbol is already a unique column
+            # label.  Direct column projection avoids a dict-of-Series copy.
+            if df.columns.is_unique and all(sym in df.columns for sym in selected):
+                return df[selected]
+            return pd.DataFrame(
+                {sym: _resolve_column(df, sym) for sym in selected}, index=df.index
+            )
 
         close = _select(_clip(matrices["close"]))
         open_px = _select(_clip(matrices["open"]))
@@ -1669,7 +1723,7 @@ def run_backtest(
     if getattr(cfg, "SIMULATE_HALTS", False):
         market_data = apply_halt_simulation(market_data)
 
-    warmup_start = _compute_warmup_start(start_date, cfg)
+    warmup_start = compute_warmup_start(start_date, cfg)
     all_target_dates = pd.date_range(start_date, end_date, freq=cfg.REBALANCE_FREQ)
 
     union_universe, universe_by_rebalance_date, _selected_universe_type = _resolve_universe_by_date(
@@ -1763,7 +1817,7 @@ def run_backtest(
     return BacktestResults(
         equity_curve=eq_weekly,
         trades=bt.trades,
-        metrics=_compute_metrics(eq_daily, cfg.INITIAL_CAPITAL, cfg.SIGNAL_ANNUAL_FACTOR, trades=bt.trades),
+        metrics=compute_metrics(eq_daily, cfg.INITIAL_CAPITAL, cfg.SIGNAL_ANNUAL_FACTOR, trades=bt.trades),
         rebal_log=rebal_log,
     )
 
@@ -1903,7 +1957,7 @@ def _calc_turnover(trades: List[Trade], eq: pd.Series, years: float) -> float:
     return turnover / clamped_years if clamped_years > 0 else 0.0
 
 
-def _compute_metrics(
+def compute_metrics(
     eq: pd.Series,
     initial: float,
     periods_per_year: int = 252,

@@ -1,3 +1,4 @@
+import osqp_preimport  # noqa: F401 # MUST be first to prevent Windows Access Violation
 import pytest
 from pathlib import Path
 import pandas as pd
@@ -134,6 +135,7 @@ def test_main_downloads_archives_when_missing(tmp_path, monkeypatch):
     class _FakeSession:
         def get(self, url, *args, **kwargs):
             return _fake_get(url, *args, **kwargs)
+
         def close(self):
             pass
 
@@ -182,6 +184,7 @@ def test_main_invokes_fallback_builder_from_2015_when_needed(tmp_path, monkeypat
 
     monkeypatch.setattr(hb, "build_historical_csv", lambda *args, **kwargs: (_ for _ in ()).throw(FileNotFoundError("missing")))
     monkeypatch.setattr(hb, "build_parquet_from_csv", lambda *args, **kwargs: None)
+
     def _fake_download_archive(universe_type: str, output_path):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
@@ -238,9 +241,8 @@ class TestHistoricalBuilder:
         }
         assert len(df) == len(expected_data)
         for date, expected_tickers in expected_data.items():
-            actual_tickers = df.loc[date, "tickers"].tolist() # Convert numpy array to list for comparison
+            actual_tickers = df.loc[date, "tickers"].tolist()  # Convert numpy array to list for comparison
             assert sorted(actual_tickers) == sorted(expected_tickers)
-
 
     def test_build_parquet_from_csv_handles_datetime_errors_gracefully(self, tmp_path):
         csv_content = """date,ticker
@@ -267,7 +269,7 @@ INVALID-DATE,RELIANCE
         }
         assert len(df) == len(expected_data)
         for date, expected_tickers in expected_data.items():
-            actual_tickers = list(df.loc[date, "tickers"]) # Use the helper for consistency
+            actual_tickers = list(df.loc[date, "tickers"])  # Use the helper for consistency
             assert sorted(actual_tickers) == sorted(expected_tickers)
 
     def test_build_parquet_from_csv_raises_file_not_found_error(self, tmp_path):
@@ -328,10 +330,10 @@ INVALID-DATE,RELIANCE
         df_rows = []
         for i, date in enumerate(dates):
             # Simulate changing universe
-            current_tickers = sorted(list(set(all_tickers[:3+i]) - set(all_tickers[i:i+1]))) # Simple change
-            if not current_tickers: # Ensure at least one ticker
+            current_tickers = sorted(list(set(all_tickers[:3+i]) - set(all_tickers[i:i+1])))  # Simple change
+            if not current_tickers:  # Ensure at least one ticker
                 current_tickers = ["TCS.NS"] 
-            if len(current_tickers) < 3: # Ensure enough tickers for diverse universe
+            if len(current_tickers) < 3:  # Ensure enough tickers for diverse universe
                 current_tickers.append(all_tickers[3+i] if 3+i < len(all_tickers) else "NEWTICKER.NS")
             df_rows.append({"date": date, "tickers": sorted(list(set(current_tickers)))})
 
@@ -347,7 +349,7 @@ INVALID-DATE,RELIANCE
     def test_verify_parquet_biased_too_few_snapshots(self, tmp_path, capsys):
         biased_parquet_path = tmp_path / "few_snapshots.parquet"
         
-        dates = pd.to_datetime(pd.date_range(start="2023-01-01", periods=5, freq="D")) # Only 5 snapshots
+        dates = pd.to_datetime(pd.date_range(start="2023-01-01", periods=5, freq="D"))  # Only 5 snapshots
         df_biased = pd.DataFrame({"tickers": [["TCS.NS"]] * 5}, index=dates)
         df_biased.index.name = "date"
         df_biased.to_parquet(biased_parquet_path, engine="pyarrow")
@@ -363,7 +365,7 @@ INVALID-DATE,RELIANCE
         biased_parquet_path = tmp_path / "low_divergence.parquet"
         
         # Create a DataFrame where first and last snapshots are nearly identical
-        dates = pd.to_datetime(pd.date_range(start="2018-01-01", periods=30, freq="ME")) # Changed M to ME
+        dates = pd.to_datetime(pd.date_range(start="2018-01-01", periods=30, freq="ME"))  # Changed M to ME
         base_tickers = ["TCS.NS", "RELIANCE.NS", "INFY.NS", "HDFCBANK.NS", "SBIN.NS"]
 
         df_rows = []
@@ -403,7 +405,7 @@ INVALID-DATE,RELIANCE
 
         df_rows = []
         base_tickers = ["TCS.NS", "RELIANCE.NS", "INFY.NS"]
-        late_joiner = "ZOMATO.NS" # Known late-joiner
+        late_joiner = "ZOMATO.NS"  # Known late-joiner
         # First snapshot: only base tickers
         df_rows.append({"date": dates[0], "tickers": sorted(base_tickers)})
 
@@ -448,14 +450,14 @@ INVALID-DATE,RELIANCE
 
         assert result is False
         captured = capsys.readouterr()
-        assert "← BIASED (today's list?)" in captured.out # Checks if the flag for oversized is present
+        assert "← BIASED (today's list?)" in captured.out  # Checks if the flag for oversized is present
         assert "STATUS: BIASED / INVALID — rebuild required" in captured.out
 
     def test_verify_parquet_biased_latest_snapshot_too_old(self, tmp_path, capsys):
         biased_parquet_path = tmp_path / "too_old.parquet"
         
         # Create a DataFrame where the latest snapshot is >1 year old
-        old_date = pd.Timestamp.today() - pd.Timedelta(days=366) # More than 1 year ago
+        old_date = pd.Timestamp.today() - pd.Timedelta(days=366)  # More than 1 year ago
         dates = pd.to_datetime(pd.date_range(end=old_date, periods=5, freq="D"))
         df_biased = pd.DataFrame({"tickers": [["TCS.NS"]] * 5}, index=dates)
         df_biased.index.name = "date"
@@ -467,3 +469,26 @@ INVALID-DATE,RELIANCE
         captured = capsys.readouterr()
         assert f"Latest snapshot is >1 year old ({old_date.date()})" in captured.out
         assert "STATUS: BIASED / INVALID — rebuild required" in captured.out
+
+def test_osqp_preimport_precedes_numeric_imports():
+    import re
+
+    repo_root = Path(__file__).resolve().parent
+    files = [
+        "historical_builder.py",
+        "build_historical_fallback.py",
+        "test_data_cache.py",
+        "test_universe_manager.py",
+        "test_historical_builder.py",
+    ]
+    for filename in files:
+        text = (repo_root / filename).read_text(encoding="utf-8")
+        guard = re.search(r"^\s*import osqp_preimport\b", text, re.MULTILINE)
+        numeric = re.search(
+            r"^\s*(?:import|from)\s+(?:numpy|pandas)\b", text, re.MULTILINE
+        )
+        assert guard is not None, f"{filename} missing osqp_preimport"
+        if numeric is not None:
+            assert guard.start() < numeric.start(), (
+                f"{filename} imports numeric libs before osqp_preimport"
+            )

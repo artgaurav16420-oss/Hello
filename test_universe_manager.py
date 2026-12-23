@@ -1,3 +1,4 @@
+import osqp_preimport  # noqa: F401 # MUST be first to prevent Windows Access Violation
 import logging
 
 import pandas as pd
@@ -256,6 +257,62 @@ def test_get_sector_map_falls_back_when_batch_tickers_raises_runtime_error(monke
     assert out == {"FOO.NS": "Unknown"}
 
 
+def test_sector_timeout_session_enforces_configured_timeout(monkeypatch):
+    captured = {}
+
+    def _fake_request(self, method, url, **kwargs):
+        captured["method"] = method
+        captured["url"] = url
+        captured["timeout"] = kwargs.get("timeout")
+        return object()
+
+    monkeypatch.setattr(um.requests.Session, "request", _fake_request)
+
+    with um._SectorTimeoutSession(12.5) as session:
+        session.request("GET", "https://example.com", timeout=99)
+
+    assert captured == {
+        "method": "GET",
+        "url": "https://example.com",
+        "timeout": 12.5,
+    }
+
+
+def test_get_sector_map_threaded_fallback_uses_configured_timeout(monkeypatch):
+    captured = {}
+
+    class _Obj:
+        def __init__(self):
+            self.info = {"sector": "Energy"}
+
+    class _YF:
+        @staticmethod
+        def Tickers(*_args, **_kwargs):
+            raise RuntimeError("batch down")
+
+        @staticmethod
+        def Ticker(symbol, session=None):
+            captured["symbol"] = symbol
+            captured["is_timeout_session"] = isinstance(
+                session, um._SectorTimeoutSession
+            )
+            captured["timeout"] = getattr(session, "_sector_timeout", None)
+            return _Obj()
+
+    class _Cfg:
+        SECTOR_FETCH_TIMEOUT = 17.5
+
+    monkeypatch.setitem(__import__("sys").modules, "yfinance", _YF)
+
+    out = um.get_sector_map(["FOO.NS"], use_cache=False, cfg=_Cfg())
+
+    assert out == {"FOO.NS": "Energy"}
+    assert captured == {
+        "symbol": "FOO.NS",
+        "is_timeout_session": True,
+        "timeout": 17.5,
+    }
+
 def test_apply_adv_filter_deduplicates_ns_equivalents(monkeypatch):
     import data_cache
     from momentum_engine import UltimateConfig
@@ -270,3 +327,49 @@ def test_apply_adv_filter_deduplicates_ns_equivalents(monkeypatch):
     out = _apply_adv_filter(inputs, UltimateConfig(MIN_ADV_CRORES=1))
 
     assert out.count("RELIANCE.NS") == 1
+
+
+def test_apply_adv_filter_with_explicit_cfg_does_not_import_momentum_engine():
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent
+    code = textwrap.dedent(
+        """
+        import osqp_preimport  # noqa: F401
+        import sys
+        import numpy as np
+        import pandas as pd
+        import data_cache
+        import universe_manager as um
+
+        idx = pd.date_range("2024-01-01", periods=30, freq="B")
+        frame = pd.DataFrame(
+            {"Close": np.full(30, 500.0), "Volume": np.full(30, 1e6)},
+            index=idx,
+        )
+
+        class _Cfg:
+            ADV_LOOKBACK = 20
+            MIN_ADV_CRORES = 1
+
+        data_cache.load_or_fetch = lambda *args, **kwargs: {"AAA.NS": frame}
+        out = um._apply_adv_filter(["AAA.NS"], _Cfg())
+        assert out == ["AAA.NS"]
+        assert "momentum_engine" not in sys.modules
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr

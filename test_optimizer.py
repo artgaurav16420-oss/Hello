@@ -3,14 +3,15 @@ import importlib
 import json
 import logging
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
 from momentum_engine import InstitutionalRiskEngine, UltimateConfig
 
-optuna = pytest.importorskip("optuna")
-optimizer = pytest.importorskip("optimizer")
+import optuna
+import optimizer
 
 @pytest.fixture
 def relaxed_train_start(monkeypatch):
@@ -135,6 +136,100 @@ def test_optimizer_logger_does_not_duplicate_handlers_on_reload():
     assert after == before
 
 
+def test_optimizer_import_has_no_runtime_side_effects(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    repo_root = Path(__file__).resolve().parent
+    (tmp_path / ".env").write_text(
+        "OPTIMIZER_IMPORT_SENTINEL=from-env\n", encoding="utf-8"
+    )
+    code = textwrap.dedent(
+        """
+        import logging
+        import os
+        import warnings
+        import osqp_preimport  # noqa: F401
+        import osqp
+        import pandas
+        import optuna
+        import optuna.logging
+        from optuna.samplers import TPESampler
+        import momentum_engine
+        import backtest_engine
+        import data_cache
+        import universe_manager
+        import log_config
+
+        os.environ.pop("OPTIMIZER_IMPORT_SENTINEL", None)
+        before_filters = list(warnings.filters)
+        before_opt_handlers = list(logging.getLogger("Optimizer").handlers)
+        before_root_handlers = list(logging.getLogger().handlers)
+        import optimizer
+
+        assert os.environ.get("OPTIMIZER_IMPORT_SENTINEL") is None
+        assert warnings.filters == before_filters
+        assert logging.getLogger("Optimizer").handlers == before_opt_handlers
+        assert logging.getLogger().handlers == before_root_handlers
+        optimizer._initialise_runtime()
+        assert os.environ.get("OPTIMIZER_IMPORT_SENTINEL") == "from-env"
+        assert warnings.filters[0][0] == "ignore"
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_initialise_runtime_applies_dotenv_optimizer_settings(monkeypatch):
+    import optimizer
+
+    monkeypatch.setattr(optimizer, "N_JOBS", optimizer._IMPORT_N_JOBS)
+    monkeypatch.setattr(optimizer, "OPTUNA_SEED", optimizer._IMPORT_OPTUNA_SEED)
+    monkeypatch.setattr(
+        optimizer, "OPTUNA_STORAGE", optimizer._IMPORT_OPTUNA_STORAGE
+    )
+
+    def fake_load_dotenv_safe():
+        monkeypatch.setenv("OPTUNA_N_JOBS", "3")
+        monkeypatch.setenv("OPTUNA_SEED", "42")
+        monkeypatch.setenv("OPTUNA_STORAGE", "sqlite:///custom.db")
+
+    monkeypatch.setattr(optimizer, "load_dotenv_safe", fake_load_dotenv_safe)
+    optimizer._initialise_runtime()
+
+    assert optimizer.N_JOBS == 3
+    assert optimizer.OPTUNA_SEED == "42"
+    assert optimizer.OPTUNA_STORAGE == "sqlite:///custom.db"
+
+
+def test_refresh_env_settings_preserves_explicit_overrides(monkeypatch):
+    import optimizer
+
+    monkeypatch.setattr(optimizer, "N_JOBS", 7)
+    monkeypatch.setattr(optimizer, "OPTUNA_SEED", "99")
+    monkeypatch.setattr(optimizer, "OPTUNA_STORAGE", "sqlite:///explicit.db")
+    monkeypatch.setenv("OPTUNA_N_JOBS", "3")
+    monkeypatch.setenv("OPTUNA_SEED", "42")
+    monkeypatch.setenv("OPTUNA_STORAGE", "sqlite:///from-env.db")
+
+    optimizer._refresh_env_settings()
+
+    assert optimizer.N_JOBS == 7
+    assert optimizer.OPTUNA_SEED == "99"
+    assert optimizer.OPTUNA_STORAGE == "sqlite:///explicit.db"
+
+
 def test_train_end_staleness_warning_emitted_after_configure(caplog, monkeypatch):
     """Warning must reach the log — i.e. fire after handlers are installed."""
     import optimizer
@@ -178,7 +273,7 @@ def test_objective_returns_zero_when_max_drawdown_is_zero(monkeypatch):
 
     monkeypatch.setattr(optimizer, "run_backtest", lambda **kwargs: _Result())
 
-    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close":[1.0]*510, "Volume":[1e6]*510}, index=pd.date_range("2017-01-01", periods=510, freq="B"))}, universe_type="nifty500")
+    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close": [1.0]*510, "Volume": [1e6]*510}, index=pd.date_range("2017-01-01", periods=510, freq="B"))}, universe_type="nifty500")
     trial = _fixed_trial_params()
 
     score, calmar = objective(trial)
@@ -195,7 +290,7 @@ def test_objective_propagates_optimization_error(monkeypatch):
         ),
     )
 
-    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close":[1.0]*510, "Volume":[1e6]*510}, index=pd.date_range("2017-01-01", periods=510, freq="B"))}, universe_type="nifty500")
+    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close": [1.0]*510, "Volume": [1e6]*510}, index=pd.date_range("2017-01-01", periods=510, freq="B"))}, universe_type="nifty500")
     trial = _fixed_trial_params()
 
     with pytest.raises(optimizer.OptimizationError, match="Solver failed"):
@@ -209,7 +304,7 @@ def test_objective_propagates_unexpected_errors(monkeypatch):
         lambda **kwargs: (_ for _ in ()).throw(TypeError("bad type")),
     )
 
-    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close":[1.0]*510, "Volume":[1e6]*510}, index=pd.date_range("2017-01-01", periods=510, freq="B"))}, universe_type="nifty500")
+    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close": [1.0]*510, "Volume": [1e6]*510}, index=pd.date_range("2017-01-01", periods=510, freq="B"))}, universe_type="nifty500")
     trial = _fixed_trial_params()
 
     with pytest.raises(TypeError, match="bad type"):
@@ -230,7 +325,7 @@ def test_objective_returns_numeric_score_without_hard_drawdown_prune(monkeypatch
 
     monkeypatch.setattr(optimizer, "run_backtest", lambda **kwargs: _Result())
 
-    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close":[1.0]*510, "Volume":[1e6]*510}, index=pd.date_range("2017-01-01", periods=510, freq="B"))}, universe_type="nifty500")
+    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close": [1.0]*510, "Volume": [1e6]*510}, index=pd.date_range("2017-01-01", periods=510, freq="B"))}, universe_type="nifty500")
     trial = _fixed_trial_params(HALFLIFE_SLOW=65, RISK_AVERSION=12.0)
 
     out = objective(trial)
@@ -276,7 +371,7 @@ def test_fitness_falls_back_to_decay_and_zero_positions_when_forced_cash_flag_mi
     assert diag["concentration_mult"] > 1.0
 
 
-def test_fitness_marks_reachable_score_plateaus_as_ceiling_hits():
+def test_fitness_has_no_ceiling_hit_diagnostic():
     metrics = {"cagr": 32.0, "max_dd": 0.01, "turnover": 0.0, "sortino": 10.0}
     rebal_log = pd.DataFrame(
         {
@@ -291,7 +386,7 @@ def test_fitness_marks_reachable_score_plateaus_as_ceiling_hits():
 
     assert score > 2.0
     assert diag["anomaly_hit"] is False
-    assert diag["ceiling_hit"] is False
+    assert "ceiling_hit" not in diag
 
 
 def test_fitness_applies_nonlinear_turnover_drag_above_18x():
@@ -331,17 +426,17 @@ def test_save_optimal_config_replaces_existing_file_atomically(tmp_path: Path):
     captured = {}
     original_replace = optimizer.os.replace
 
-    def _capturing_replace(src, dst):
+    def _capturing_replace(src: Any, dst: Any) -> Any:
         captured["src"] = src
         captured["dst"] = dst
         captured["src_exists_before_replace"] = Path(src).exists()
         return original_replace(src, dst)
 
-    optimizer.os.replace = _capturing_replace
+    setattr(optimizer.os, "replace", _capturing_replace)
     try:
         optimizer.save_optimal_config({"HALFLIFE_FAST": 34}, str(output_path))
     finally:
-        optimizer.os.replace = original_replace
+        setattr(optimizer.os, "replace", original_replace)
 
     with output_path.open("r", encoding="utf-8") as fh:
         payload = json.load(fh)
@@ -372,7 +467,7 @@ def test_pre_load_data_deduplicates_inputs_and_appends_crsldx_index(monkeypatch)
     assert result["market_data"]["ok"] is True
     assert "^NSEI" in result["market_data"]
     assert result["precomputed_matrices"] is None
-    assert captured["required_start"] == optimizer._compute_warmup_start("2020-01-01", optimizer.UltimateConfig())
+    assert captured["required_start"] == optimizer.compute_warmup_start("2020-01-01", optimizer.UltimateConfig())
     assert captured["required_end"] == optimizer.TEST_END
     assert captured["tickers"].count("ABC") == 1
     assert "^NSEI" in captured["tickers"]
@@ -409,7 +504,7 @@ def test_pre_load_data_includes_historical_union_for_nifty500(monkeypatch):
     assert result["market_data"]["ok"] is True
     assert "^NSEI" in result["market_data"]
     assert result["precomputed_matrices"] is None
-    assert captured["required_start"] == optimizer._compute_warmup_start("2020-01-01", optimizer.UltimateConfig())
+    assert captured["required_start"] == optimizer.compute_warmup_start("2020-01-01", optimizer.UltimateConfig())
     assert captured["required_end"] == optimizer.TEST_END
     assert "LIVEONLY" in captured["tickers"]
     assert "OLD1" in captured["tickers"]
@@ -542,7 +637,7 @@ def test_pre_load_data_uses_normalized_fallback_universe_for_history(monkeypatch
 def test_objective_suggests_cvar_lookback_for_non_fixed_trials(monkeypatch):
     monkeypatch.setattr(optimizer, "run_backtest", lambda **kwargs: _StaticResult())
 
-    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close":[1.0]*610, "Volume":[1e6]*610}, index=pd.date_range("2017-01-01", periods=610, freq="B"))}, universe_type="nifty500")
+    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close": [1.0]*610, "Volume": [1e6]*610}, index=pd.date_range("2017-01-01", periods=610, freq="B"))}, universe_type="nifty500")
     trial = _TrackingTrial()
 
     objective(trial)
@@ -555,7 +650,7 @@ def test_objective_suggests_cvar_lookback_for_non_fixed_trials(monkeypatch):
 def test_objective_suggests_min_exposure_floor_for_non_fixed_trials(monkeypatch):
     monkeypatch.setattr(optimizer, "run_backtest", lambda **kwargs: _StaticResult())
 
-    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close":[1.0]*610, "Volume":[1e6]*610}, index=pd.date_range("2017-01-01", periods=610, freq="B"))}, universe_type="nifty500")
+    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close": [1.0]*610, "Volume": [1e6]*610}, index=pd.date_range("2017-01-01", periods=610, freq="B"))}, universe_type="nifty500")
     trial = _TrackingTrial()
 
     objective(trial)
@@ -578,7 +673,7 @@ def test_objective_uses_configurable_search_space(monkeypatch):
         "CVAR_DAILY_LIMIT": (0.03, 0.03, 0.005),
     }
     objective = optimizer.MomentumObjective(
-        market_data={"DUMMY": pd.DataFrame({"Close":[1.0]*610, "Volume":[1e6]*610}, index=pd.date_range("2017-01-01", periods=610, freq="B"))}, universe_type="nifty500", search_space=custom_space
+        market_data={"DUMMY": pd.DataFrame({"Close": [1.0]*610, "Volume": [1e6]*610}, index=pd.date_range("2017-01-01", periods=610, freq="B"))}, universe_type="nifty500", search_space=custom_space
     )
     trial = optuna.trial.FixedTrial(
         {
@@ -611,7 +706,7 @@ def test_objective_accepts_halflife_bounds_with_step(monkeypatch):
         "CVAR_DAILY_LIMIT": (0.04, 0.04, 0.005),
     }
     objective = optimizer.MomentumObjective(
-        market_data={"DUMMY": pd.DataFrame({"Close":[1.0]*610, "Volume":[1e6]*610}, index=pd.date_range("2017-01-01", periods=610, freq="B"))}, universe_type="nifty500", search_space=custom_space
+        market_data={"DUMMY": pd.DataFrame({"Close": [1.0]*610, "Volume": [1e6]*610}, index=pd.date_range("2017-01-01", periods=610, freq="B"))}, universe_type="nifty500", search_space=custom_space
     )
     trial = optuna.trial.FixedTrial(
         {
@@ -649,6 +744,7 @@ def test_run_optimization_uses_selected_universe(monkeypatch):
     monkeypatch.setattr(optimizer, "save_optimal_config", lambda best_params: None)
 
     captured = {}
+
     def _capture_preload(universe_type):
         captured["pre_load_universe"] = universe_type
         return {}
@@ -670,6 +766,7 @@ def test_run_optimization_normalizes_unknown_universe(monkeypatch):
     monkeypatch.setattr(optimizer, "save_optimal_config", lambda best_params: None)
 
     captured = {}
+
     def _capture_preload(universe_type):
         captured["pre_load_universe"] = universe_type
         return {}
@@ -753,7 +850,7 @@ def test_objective_allows_equal_halflife_values(monkeypatch):
 
     monkeypatch.setattr(optimizer, "run_backtest", lambda **kwargs: _Result())
 
-    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close":[1.0]*610, "Volume":[1e6]*610}, index=pd.date_range("2017-01-01", periods=610, freq="B"))}, universe_type="nifty500")
+    objective = optimizer.MomentumObjective(market_data={"DUMMY": pd.DataFrame({"Close": [1.0]*610, "Volume": [1e6]*610}, index=pd.date_range("2017-01-01", periods=610, freq="B"))}, universe_type="nifty500")
     trial = _fixed_trial_params(HALFLIFE_SLOW=21)
 
     score, _ = objective(trial)
@@ -1097,11 +1194,14 @@ def test_objective_cvar_lookback_min_scales_with_dimensionality(monkeypatch):
 
     class _RecordingTrial:
         params = {}
+
         def __init__(self):
             self.bounds = {}
+
         def suggest_int(self, name, low, high, step=1):
             self.bounds[name] = (low, high, step)
             return low
+
         def suggest_float(self, name, low, high, step=None):
             return low
 
@@ -1109,7 +1209,7 @@ def test_objective_cvar_lookback_min_scales_with_dimensionality(monkeypatch):
     monkeypatch.setattr(optimizer, "run_backtest", lambda **kwargs: _StaticResult())
 
     idx = pd.date_range("2017-01-01", periods=610, freq="B")
-    objective = optimizer.MomentumObjective(market_data={"SYM00": pd.DataFrame({"Close":[1.0]*610, "Volume":[1e6]*610}, index=idx)}, universe_type="n")
+    objective = optimizer.MomentumObjective(market_data={"SYM00": pd.DataFrame({"Close": [1.0]*610, "Volume": [1e6]*610}, index=idx)}, universe_type="n")
     trial = _RecordingTrial()
 
     objective(trial)
@@ -1144,7 +1244,7 @@ def test_objective_prunes_when_cvar_lookback_bounds_are_infeasible(monkeypatch, 
     ss["MAX_POSITIONS"] = (120, 120, 1)
 
     objective = optimizer.MomentumObjective(
-        market_data={"SYM00": pd.DataFrame({"Close":[1.0]*1000, "Volume":[1e6]*1000}, index=idx)},
+        market_data={"SYM00": pd.DataFrame({"Close": [1.0]*1000, "Volume": [1e6]*1000}, index=idx)},
         universe_type="n",
         search_space=ss,
     )
@@ -1170,7 +1270,7 @@ def test_objective_does_not_count_floor_score_as_gate_hit(monkeypatch):
     monkeypatch.setattr(optimizer, "_fitness_from_metrics", lambda *_args: _objective_diag(score=0.5))
 
     idx = pd.date_range("2017-01-01", periods=610, freq="B")
-    objective = optimizer.MomentumObjective(market_data={"SYM00": pd.DataFrame({"Close":[1.0]*610, "Volume":[1e6]*610}, index=idx)}, universe_type="n")
+    objective = optimizer.MomentumObjective(market_data={"SYM00": pd.DataFrame({"Close": [1.0]*610, "Volume": [1e6]*610}, index=idx)}, universe_type="n")
     trial = _fixed_trial_params(HALFLIFE_SLOW=65, RISK_AVERSION=12.0)
 
     score, _ = objective(trial)
@@ -1196,7 +1296,7 @@ def test_objective_prunes_after_third_structural_gate_hit(monkeypatch):
     monkeypatch.setattr(optimizer, "_fitness_from_metrics", lambda *_args: _objective_diag(score=-2.0, dd_gate_hit=True))
 
     idx = pd.date_range("2017-01-01", periods=610, freq="B")
-    objective = optimizer.MomentumObjective(market_data={"SYM00": pd.DataFrame({"Close":[1.0]*610, "Volume":[1e6]*610}, index=idx)}, universe_type="n")
+    objective = optimizer.MomentumObjective(market_data={"SYM00": pd.DataFrame({"Close": [1.0]*610, "Volume": [1e6]*610}, index=idx)}, universe_type="n")
     trial = _fixed_trial_params(HALFLIFE_SLOW=65, RISK_AVERSION=12.0)
 
     with pytest.raises(optuna.TrialPruned):
@@ -1223,11 +1323,13 @@ def test_error_triage_callback_records_runtimeerror_class():
     class _Storage:
         def get_trial(self, _trial_id):
             return type("T", (), {"state": optuna.trial.TrialState.FAIL})()
+
         def set_trial_user_attr(self, _trial_id, key, value):
             captured[key] = value
 
     class _Study:
         _storage = _Storage()
+
         def stop(self):
             pass
 
@@ -1252,11 +1354,13 @@ def test_error_triage_watchdog_stops_study(monkeypatch):
     class _Storage:
         def get_trial(self, _trial_id):
             return type("T", (), {"state": optuna.trial.TrialState.FAIL})()
+
         def set_trial_user_attr(self, _trial_id, key, value):
             pass
 
     class _Study:
         _storage = _Storage()
+
         def stop(self):
             stopped["value"] = True
 
@@ -1314,6 +1418,7 @@ def test_run_optimization_sets_sqlite_wal_mode(tmp_path: Path, monkeypatch):
         best_trials = [trial]
         trials = [trial]
         directions = [optuna.study.StudyDirection.MAXIMIZE, optuna.study.StudyDirection.MAXIMIZE]
+
         def optimize(self, *_args, **_kwargs):
             return None
 
@@ -1358,7 +1463,7 @@ def test_best_trial_callback_logs_best_trial(caplog):
         number = 5
         values = [1.5, 1.2]
         params = {"P1": 100}
-        user_attrs = {"slice_diags": [{"year": 2020, "cagr": 10.0, "max_dd": 5.0, "turnover": 0.0, "avg_positions": 10.0, "avg_exposure": 1.0, "forced_cash_penalty": 0.0, "score": 1.0, "ceiling_hit": False, "dd_gate_hit": False, "anomaly_hit": False}]}
+        user_attrs = {"slice_diags": [{"year": 2020, "cagr": 10.0, "max_dd": 5.0, "turnover": 0.0, "avg_positions": 10.0, "avg_exposure": 1.0, "forced_cash_penalty": 0.0, "score": 1.0, "dd_gate_hit": False, "anomaly_hit": False}]}
 
     trial = MockTrial()
 
@@ -1374,6 +1479,49 @@ def test_best_trial_callback_logs_best_trial(caplog):
         handler(study, trial)
 
     assert "NEW BEST" in caplog.text
+
+
+def test_best_trial_callback_ignores_removed_ceiling_flag(caplog):
+    handler = optimizer.BestTrialCallbackHandler()
+
+    class MockTrial:
+        state = optuna.trial.TrialState.COMPLETE
+        number = 5
+        values = [1.5, 1.2]
+        params = {"P1": 100}
+        user_attrs = {
+            "slice_diags": [
+                {
+                    "year": 2020,
+                    "cagr": 10.0,
+                    "max_dd": 5.0,
+                    "turnover": 0.0,
+                    "avg_positions": 10.0,
+                    "avg_exposure": 1.0,
+                    "forced_cash_penalty": 0.0,
+                    "score": 1.0,
+                    "ceiling_hit": True,
+                    "dd_gate_hit": False,
+                    "anomaly_hit": False,
+                }
+            ]
+        }
+
+    trial = MockTrial()
+
+    class MockStudy:
+        def __init__(self, t):
+            self.best_trials = [t]
+            self.directions = [
+                optuna.study.StudyDirection.MAXIMIZE,
+                optuna.study.StudyDirection.MAXIMIZE,
+            ]
+            self.trials = [t]
+
+    with caplog.at_level("INFO"):
+        handler(MockStudy(trial), trial)
+
+    assert "CEIL" not in caplog.text
 
 
 def _objective_diag(*, score, dd_gate_hit=False, anomaly_hit=False):
@@ -1395,7 +1543,6 @@ def _objective_diag(*, score, dd_gate_hit=False, anomaly_hit=False):
             "score": score,
             "dd_gate_hit": dd_gate_hit,
             "anomaly_hit": anomaly_hit,
-            "ceiling_hit": False,
         },
     )
 
@@ -1493,7 +1640,7 @@ class TestOptimizer:
         """
         rebal_log_low_pos = pd.DataFrame({
             "realised_cvar": [0.01], "exposure_multiplier": [1.0], "n_positions": [1],
-        }) # Avg pos = 1
+        })  # Avg pos = 1
         
         # Default CONCENTRATION_MIN_POSITIONS = 6.0, CONCENTRATION_PENALTY_WEIGHT = 0.30
         # _pos_deficit = max(0.0, 6.0 - 1.0) = 5.0
@@ -1509,7 +1656,7 @@ class TestOptimizer:
         # Case 1: avg_exposure < 0.25
         rebal_log_low_exposure = pd.DataFrame({
             "realised_cvar": [0.01], "exposure_multiplier": [0.1], "n_positions": [8],
-        }) # Avg exp = 0.1
+        })  # Avg exp = 0.1
         # exposure_penalty = (0.25 - 0.1) * 2.0 = 0.3
 
         _, _, diag_low_exp = optimizer._fitness_from_metrics(basic_metrics, rebal_log_low_exposure, mock_cfg)
@@ -1535,7 +1682,7 @@ class TestOptimizer:
 
         # Sortino < target, but > 0.5 * target
         metrics_low_sortino = basic_metrics.copy()
-        metrics_low_sortino["sortino"] = 1.0 # 1.0 / 2.5 = 0.4, but min is 0.5, so 0.5
+        metrics_low_sortino["sortino"] = 1.0  # 1.0 / 2.5 = 0.4, but min is 0.5, so 0.5
         _, _, diag_low = optimizer._fitness_from_metrics(metrics_low_sortino, empty_rebal_log, mock_cfg)
         assert diag_low["sortino_quality"] == pytest.approx(0.5)
 
@@ -1547,7 +1694,7 @@ class TestOptimizer:
 
         # Sortino > target, but capped at 1.15
         metrics_high_sortino = basic_metrics.copy()
-        metrics_high_sortino["sortino"] = 5.0 # 5.0 / 2.5 = 2.0, but max is 1.15, so 1.15
+        metrics_high_sortino["sortino"] = 5.0  # 5.0 / 2.5 = 2.0, but max is 1.15, so 1.15
         _, _, diag_high = optimizer._fitness_from_metrics(metrics_high_sortino, empty_rebal_log, mock_cfg)
         assert diag_high["sortino_quality"] == pytest.approx(1.15)
 
@@ -1557,7 +1704,7 @@ class TestOptimizer:
         IS_DD_GATE = 40.0, IS_DD_PENALTY_PCT = 12.0
         """
         metrics = basic_metrics.copy()
-        metrics["max_dd"] = -22.0 # Between 12.0 and 40.0
+        metrics["max_dd"] = -22.0  # Between 12.0 and 40.0
         # dd_excess = max(0.0, 22.0 - 12.0) = 10.0
         # dd_penalty = (10.0 ** 2) / 100.0 = 1.0
 
@@ -1569,7 +1716,7 @@ class TestOptimizer:
         """
         Tests log1p and copysign transformation for raw scores.
         """
-        metrics_positive_raw = basic_metrics.copy() # Will result in positive raw
+        metrics_positive_raw = basic_metrics.copy()  # Will result in positive raw
         metrics_positive_raw["cagr"] = 100.0
         metrics_positive_raw["max_dd"] = -5.0
         metrics_positive_raw["turnover"] = 0.0
@@ -1589,19 +1736,19 @@ class TestOptimizer:
         sortino      = 2.5
         
         cfg = mock_cfg
-        turnover_drag = 0.0 # From _compute_turnover_drag
-        cagr_net = cagr - turnover_drag # 100.0
+        turnover_drag = 0.0  # From _compute_turnover_drag
+        cagr_net = cagr - turnover_drag  # 100.0
 
         avg_cvar = 0.0
         avg_positions = 0.0
         
-        _pos_deficit = max(0.0, float(cfg.CONCENTRATION_MIN_POSITIONS) - avg_positions) # 6.0 - 0.0 = 6.0
-        concentration_mult = 1.0 + _pos_deficit * float(cfg.CONCENTRATION_PENALTY_WEIGHT) # 1.0 + 6.0 * 0.30 = 2.8
+        _pos_deficit = max(0.0, float(cfg.CONCENTRATION_MIN_POSITIONS) - avg_positions)  # 6.0 - 0.0 = 6.0
+        concentration_mult = 1.0 + _pos_deficit * float(cfg.CONCENTRATION_PENALTY_WEIGHT)  # 1.0 + 6.0 * 0.30 = 2.8
 
-        risk_penalty = (max_dd + (avg_cvar * 100.0 * 2.0) + 1.0) * concentration_mult # (5.0 + 0 + 1.0) * 2.8 = 16.8
-        exposure_penalty = 0.5 # from avg_positions < 1.0
+        risk_penalty = (max_dd + (avg_cvar * 100.0 * 2.0) + 1.0) * concentration_mult  # (5.0 + 0 + 1.0) * 2.8 = 16.8
+        exposure_penalty = 0.5  # from avg_positions < 1.0
         
-        sortino_quality = min(max(sortino / float(cfg.SORTINO_QUALITY_TARGET), 0.50), 1.15) # min(max(2.5/2.5, 0.5), 1.15) = 1.0
+        sortino_quality = min(max(sortino / float(cfg.SORTINO_QUALITY_TARGET), 0.50), 1.15)  # min(max(2.5/2.5, 0.5), 1.15) = 1.0
 
         dd_penalty = 0.0
         
@@ -1616,7 +1763,7 @@ class TestOptimizer:
         metrics_negative_raw["cagr"] = -5.0
         metrics_negative_raw["max_dd"] = -10.0
         metrics_negative_raw["turnover"] = 0.0
-        metrics_negative_raw["sortino"] = 0.1 # This should lead to a very low score
+        metrics_negative_raw["sortino"] = 0.1  # This should lead to a very low score
         
         _, _, diag_neg = optimizer._fitness_from_metrics(metrics_negative_raw, empty_rebal_log, mock_cfg)
         
@@ -1624,14 +1771,14 @@ class TestOptimizer:
         max_dd       = 10.0
         sortino      = 0.1
         
-        cagr_net = cagr - turnover_drag # -5.0
+        cagr_net = cagr - turnover_drag  # -5.0
         
         # Remaining penalty multipliers are similar assuming same empty_rebal_log
-        _pos_deficit = max(0.0, float(cfg.CONCENTRATION_MIN_POSITIONS) - avg_positions) # 6.0 - 0.0 = 6.0
-        concentration_mult = 1.0 + _pos_deficit * float(cfg.CONCENTRATION_PENALTY_WEIGHT) # 1.0 + 6.0 * 0.30 = 2.8
-        risk_penalty = (max_dd + (avg_cvar * 100.0 * 2.0) + 1.0) * concentration_mult # (10.0 + 0 + 1.0) * 2.8 = 30.8
+        _pos_deficit = max(0.0, float(cfg.CONCENTRATION_MIN_POSITIONS) - avg_positions)  # 6.0 - 0.0 = 6.0
+        concentration_mult = 1.0 + _pos_deficit * float(cfg.CONCENTRATION_PENALTY_WEIGHT)  # 1.0 + 6.0 * 0.30 = 2.8
+        risk_penalty = (max_dd + (avg_cvar * 100.0 * 2.0) + 1.0) * concentration_mult  # (10.0 + 0 + 1.0) * 2.8 = 30.8
         exposure_penalty = 0.5
-        sortino_quality = min(max(sortino / float(cfg.SORTINO_QUALITY_TARGET), 0.50), 1.15) # min(max(0.1/2.5, 0.5), 1.15) = 0.5
+        sortino_quality = min(max(sortino / float(cfg.SORTINO_QUALITY_TARGET), 0.50), 1.15)  # min(max(0.1/2.5, 0.5), 1.15) = 0.5
 
         raw_neg = (cagr_net / risk_penalty) * sortino_quality - exposure_penalty - dd_penalty
         expected_score_neg = np.copysign(np.log1p(abs(raw_neg)), raw_neg)
@@ -1639,7 +1786,7 @@ class TestOptimizer:
         assert diag_neg["raw_score"] == pytest.approx(raw_neg)
         assert diag_neg["score"] == pytest.approx(expected_score_neg)
         assert diag_neg["score"] < 0
-        assert diag_neg["score"] > -2.0 # Should not hit the hard floor unless very negative
+        assert diag_neg["score"] > -2.0  # Should not hit the hard floor unless very negative
 
     def test_extract_rebalance_summary_with_data(self, basic_rebal_log):
         """
@@ -1659,7 +1806,7 @@ class TestOptimizer:
         avg_cvar, avg_exposure, avg_positions, n_rebalances = optimizer._extract_rebalance_summary(empty_rebal_log)
         
         assert avg_cvar == pytest.approx(0.0)
-        assert avg_exposure == pytest.approx(1.0) # Fallback to 1.0
+        assert avg_exposure == pytest.approx(1.0)  # Fallback to 1.0
         assert avg_positions == pytest.approx(0.0)
         assert n_rebalances == 0
 
@@ -1667,8 +1814,8 @@ class TestOptimizer:
         """
         Tests that penalty multipliers are 1.0 or 0.0 when conditions are not met.
         """
-        avg_positions = 10.0 # Above CONCENTRATION_MIN_POSITIONS (6.0)
-        avg_exposure = 0.5 # Above 0.25 threshold
+        avg_positions = 10.0  # Above CONCENTRATION_MIN_POSITIONS (6.0)
+        avg_exposure = 0.5  # Above 0.25 threshold
         avg_cvar = 0.01
         max_dd = 10.0
 

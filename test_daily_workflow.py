@@ -139,8 +139,6 @@ def test_run_scan_keeps_context_active_and_flushes_dead_letter_without_trades(mo
     assert captured["flush_corr"] == captured["engine_corr"]
 
 
-
-
 def test_run_scan_uses_last_known_price_when_live_quote_is_all_nan(monkeypatch):
     idx = pd.date_range("2024-01-01", periods=6)
     md = {
@@ -162,6 +160,7 @@ def test_run_scan_uses_last_known_price_when_live_quote_is_all_nan(monkeypatch):
     monkeypatch.setattr("momentum_engine.execute_rebalance", lambda *args, **kwargs: 0.0)
     monkeypatch.setattr(dw, "_load_pending_sentinel", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(dw, "_try_claim_pending_sentinel", lambda *_args, **_kwargs: True)
+
     def _fake_generate_signals(*_args, **_kwargs):
         import numpy as np
         # FIX-MB2-TESTGATENAMES: Use renamed keys from FIX-MB-GATENAMES.
@@ -271,6 +270,7 @@ def test_run_scan_excludes_symbol_with_long_price_gap_after_bounded_fill(monkeyp
     monkeypatch.setattr(dw, "compute_book_cvar", lambda *_args, **_kwargs: 0.0)
     monkeypatch.setattr(dw, "compute_adv", lambda *_args, **_kwargs: np.array([1e9]))
     monkeypatch.setattr(dw, "get_sector_map", lambda syms, cfg=None: {s: 0 for s in syms})
+
     def _fake_generate_signals(*_args, **_kwargs):
         return np.array([0.02]), np.array([0.0]), [0], {
             "total": 1, "history_failed": 0, "adv_failed": 0, "knife_failed": 0, "selected": 1
@@ -441,6 +441,39 @@ def test_detect_and_apply_splits_without_anchor_compounds_visible_split_events()
     assert adjusted == ["ABC"]
     assert state.shares["ABC"] == 40
     assert state.entry_prices["ABC"] == 250.0
+
+
+@pytest.mark.parametrize("auto_adjust", [True, False])
+def test_detect_and_apply_splits_honours_split_marker_in_both_modes(auto_adjust):
+    cfg = UltimateConfig(AUTO_ADJUST_PRICES=auto_adjust)
+    state = PortfolioState(
+        shares={"ABC": 10},
+        entry_prices={"ABC": 1000.0},
+        last_known_prices={"ABC": 1000.0},
+        dividend_ledger={
+            "split:ABC": "2024-01-02:2.00000000",
+            "ABC": "2024-01-01:0.00000000",
+        },
+        cash=0.0,
+    )
+    idx = pd.date_range("2024-01-01", periods=3)
+    market_data = {
+        "ABC.NS": pd.DataFrame(
+            {
+                "Close": [1000.0, 500.0, 505.0],
+                "Dividends": [0.0, 0.0, 0.0],
+                "Stock Splits": [0.0, 2.0, 0.0],
+            },
+            index=idx,
+        )
+    }
+
+    adjusted = dw.detect_and_apply_splits(state, market_data, cfg)
+
+    assert adjusted == []
+    assert state.shares["ABC"] == 10
+    assert state.entry_prices["ABC"] == 1000.0
+    assert state.cash == 0.0
 
 
 def test_run_scan_cadence_gate_skips_rebalance(monkeypatch):
@@ -786,6 +819,43 @@ def test_circuit_breaker_save_logs_error_and_load_lock_fallback(tmp_path: Path, 
     assert loader.count == 1
 
 
+def test_daily_workflow_import_does_not_load_circuit_breaker_or_dotenv(tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    repo_root = Path(__file__).resolve().parent
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "circuit_breaker.json").write_text(
+        json.dumps({"consecutive_empty": 7}), encoding="utf-8"
+    )
+    (tmp_path / ".env").write_text(
+        "DAILY_WORKFLOW_IMPORT_SENTINEL=from-env\n", encoding="utf-8"
+    )
+    code = textwrap.dedent(
+        """
+        import os
+        import osqp_preimport  # noqa: F401
+        os.environ.pop("DAILY_WORKFLOW_IMPORT_SENTINEL", None)
+        import daily_workflow as dw
+        assert os.environ.get("DAILY_WORKFLOW_IMPORT_SENTINEL") is None
+        assert dw._circuit_breaker.count == 0
+        assert dw._get_circuit_breaker().count == 7
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
 def test_run_scan_skips_rebalance_when_pending_sentinel_exists_for_today(monkeypatch):
     idx = pd.date_range("2024-01-01", periods=6)
     md = {
@@ -844,7 +914,6 @@ class TestDailyWorkflow:
         # Mock the circuit breaker to prevent file I/O during tests
         monkeypatch.setattr(dw, "_circuit_breaker", dw.CircuitBreaker())
 
-
     @pytest.fixture
     def mock_dependencies(self, monkeypatch):
         """Central fixture for mocking external and slow dependencies."""
@@ -867,6 +936,7 @@ class TestDailyWorkflow:
         from momentum_engine import RebalancePipelineResult, RebalanceContext
         
         call_log = {}
+
         def mock_rebalance_pipeline(ctx: RebalanceContext):
             call_log['ctx'] = ctx
             # Simulate a rebalance by updating weights and shares
@@ -886,7 +956,6 @@ class TestDailyWorkflow:
         monkeypatch.setattr(dw, "run_rebalance_pipeline", mock_rebalance_pipeline)
         return call_log
 
-
     def test_run_scan_integration_with_user_confirmation(self, mock_dependencies, monkeypatch):
         """
         Tests the full `_run_scan` flow followed by `_preview_scan_and_maybe_save`
@@ -901,6 +970,7 @@ class TestDailyWorkflow:
         
         # Mock save_portfolio_state to track calls
         save_calls = []
+
         def mock_save(state, name):
             save_calls.append((state, name))
         monkeypatch.setattr(dw, "save_portfolio_state", mock_save)
@@ -931,7 +1001,6 @@ class TestDailyWorkflow:
         assert ctx.cfg is not None
         assert ctx.pv == pytest.approx(1_000_000.0)
 
-
     def test_run_scan_integration_with_user_rejection(self, mock_dependencies, monkeypatch):
         """
         Tests the full `_run_scan` flow followed by `_preview_scan_and_maybe_save`
@@ -946,6 +1015,7 @@ class TestDailyWorkflow:
         monkeypatch.setattr("builtins.input", lambda prompt: "n")
         
         save_calls = []
+
         def mock_save(state, name):
             save_calls.append((state, name))
         monkeypatch.setattr(dw, "save_portfolio_state", mock_save)
@@ -972,3 +1042,23 @@ class TestDailyWorkflow:
         # Check that market cache is populated even on rejection
         assert "nse_total" in mkt_cache
         assert "RELIANCE.NS" in mkt_cache["nse_total"]
+
+    def test_run_scan_integration_accepts_string_sector_map(
+        self, mock_dependencies, monkeypatch
+    ):
+        monkeypatch.setattr(
+            dw,
+            "get_sector_map",
+            lambda syms, cfg=None: {s: "Energy" for s in syms},
+        )
+        monkeypatch.setattr("builtins.input", lambda prompt: "n")
+
+        states = {"nse_total": PortfolioState(cash=1_000_000.0)}
+        mkt_cache = {}
+
+        dw._handle_nse_total_scan(states, mkt_cache)
+
+        ctx = mock_dependencies["ctx"]
+        assert ctx.sector_labels is not None
+        assert ctx.sector_labels.dtype.kind in ("i", "u")
+        assert all(int(label) == 0 for label in ctx.sector_labels)

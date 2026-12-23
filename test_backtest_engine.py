@@ -1,4 +1,4 @@
-import osqp_preimport
+import osqp_preimport  # noqa: F401
 import pytest
 import numpy as np
 import pandas as pd
@@ -77,7 +77,7 @@ def test_run_rebalance_passes_adv_vector_to_execute_rebalance(monkeypatch):
         )
 
     monkeypatch.setattr(be, "run_rebalance_pipeline", _fake_run_rebalance_pipeline)
-    monkeypatch.setattr(be, "_build_adv_vector", lambda *_args, **_kwargs: (np.array([12345.0]), pd.DataFrame()))
+    monkeypatch.setattr(be, "build_adv_vector", lambda *_args, **_kwargs: (np.array([12345.0]), pd.DataFrame()))
 
     _run_single_rebalance(bt, close, volume, returns)
 
@@ -169,6 +169,7 @@ def test_run_applies_dividends_on_rebalance_day(monkeypatch):
     # Capture cash during rebalance to verify it doesn't include the dividend yet.
     captured_cash = []
     original_rebalance = bt._run_rebalance
+
     def mock_rebalance(*args, **kwargs):
         captured_cash.append(bt.state.cash)
         return original_rebalance(*args, **kwargs)
@@ -189,14 +190,13 @@ def test_run_applies_dividends_on_rebalance_day(monkeypatch):
     # Final equity should include the dividend: cash(100) + shares(100)*price(10) = 1100.
     assert bt._eq_vals[-1] == 1100.0
 
-
     assert bt._eq_vals[-1] == 1100.0
 
 
 def test_snap_rebalance_dates_to_holidays_merges_universe():
     """Verify that multiple theoretical rebalance dates mapping to the same
     valid trading day (e.g. holiday collision) results in a merged universe."""
-    trading_index = pd.to_datetime(["2020-01-01", "2020-01-03"]) # Jan 2 is a holiday
+    trading_index = pd.to_datetime(["2020-01-01", "2020-01-03"])  # Jan 2 is a holiday
     theoretical_dates = pd.to_datetime(["2020-01-02", "2020-01-03"])
     universe_map = {
         pd.Timestamp("2020-01-02"): {"AAA"},
@@ -259,7 +259,7 @@ def test_run_backtest_uses_adjusted_close_for_valuation_when_auto_adjust_enabled
 
     import unittest.mock as mock
     with mock.patch.object(be.BacktestEngine, "run", _fake_run):
-        results = be.run_backtest(
+        be.run_backtest(
             market_data=market_data,
             start_date="2020-01-01",
             end_date="2020-01-03",
@@ -401,7 +401,7 @@ def test_backtest_run_handles_empty_close_dataframe():
 def test_compute_metrics_handles_non_positive_initial_capital():
     eq = pd.Series([100.0, 110.0], index=pd.date_range("2020-01-01", periods=2, freq="B"))
 
-    metrics = be._compute_metrics(eq, initial=0.0)
+    metrics = be.compute_metrics(eq, initial=0.0)
 
     assert metrics["cagr"] == 0.0
     assert metrics["calmar"] == 0.0
@@ -418,7 +418,7 @@ def test_compute_metrics_turnover_uses_round_trip_units():
         be.Trade("AAA", pd.Timestamp("2020-12-30"), -1, 100.0, 0.0, "SELL"),
     ]
 
-    metrics = be._compute_metrics(eq, trades=trades, initial=100.0)
+    metrics = be.compute_metrics(eq, trades=trades, initial=100.0)
 
     assert metrics["turnover"] == pytest.approx(1.0, abs=0.01)
 
@@ -516,7 +516,7 @@ class TestBacktestEngine:
             HALFLIFE_SLOW=4,
             ADV_LOOKBACK=5,
             # Adjusted these for smaller dataset and to satisfy min_periods <= window
-            REGIME_SMA_FAST_WINDOW=10, # min_fast_periods becomes max(10, 10*0.8=8) = 10
+            REGIME_SMA_FAST_WINDOW=10,  # min_fast_periods becomes max(10, 10*0.8=8) = 10
             REGIME_SMA_WINDOW=25,     # min_sma_periods becomes max(20, 25*0.8=20) = 20
             EQUITY_HIST_CAP=10,
             SIGNAL_LAG_DAYS = 0,
@@ -530,16 +530,16 @@ class TestBacktestEngine:
         Verifies that the backtest produces a valid result with trades.
         """
         # We have limited data, so we must override the warmup calculation
-        def mock_compute_warmup_start(start_date, cfg):
+        def mockcompute_warmup_start(start_date, cfg):
             # Just need a few days for our short lookbacks
             return (pd.Timestamp(start_date) - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
 
-        monkeypatch.setattr(be, "_compute_warmup_start", mock_compute_warmup_start)
+        monkeypatch.setattr(be, "compute_warmup_start", mockcompute_warmup_start)
 
         results = be.run_backtest(
             market_data=self.market_data,
             universe=self.universe,
-            start_date="2023-01-10", # Needs enough history for lookbacks
+            start_date="2023-01-10",  # Needs enough history for lookbacks
             end_date="2023-01-31",
             cfg=self.cfg,
         )
@@ -580,3 +580,202 @@ class TestBacktestEngine:
                 end_date="2023-01-01",
                 cfg=self.cfg,
             )
+
+
+def test_prepare_backtest_matrices_select_fast_path_and_fallback():
+    """F-060: direct projection and alias/missing fallback remain identical."""
+    idx = pd.date_range("2020-01-01", periods=3, freq="D")
+    base = pd.DataFrame(
+        {"AAA": [10.0, 11.0, 12.0], "BBB": [20.0, 21.0, 22.0]},
+        index=idx,
+    )
+    matrices = {
+        key: base.copy()
+        for key in (
+            "close", "open", "high", "low", "dividends",
+            "splits", "volume", "returns",
+        )
+    }
+    cfg = UltimateConfig()
+
+    out = be._prepare_backtest_matrices(
+        {}, {"BBB", "AAA"}, "2020-01-01", "2020-01-03", cfg, matrices
+    )
+    pd.testing.assert_frame_equal(out["close"], base[["AAA", "BBB"]])
+    pd.testing.assert_frame_equal(out["open"], base[["AAA", "BBB"]])
+
+    # Alias fallback: AAA.NS resolves to the bare AAA matrix column.
+    alias_out = be._prepare_backtest_matrices(
+        {}, {"BBB", "AAA.NS"}, "2020-01-01", "2020-01-03", cfg, matrices
+    )
+    expected_alias = pd.DataFrame(
+        {"AAA.NS": base["AAA"], "BBB": base["BBB"]}, index=idx
+    )
+    pd.testing.assert_frame_equal(alias_out["close"], expected_alias)
+    pd.testing.assert_frame_equal(alias_out["volume"], expected_alias)
+
+    with pytest.raises(ValueError, match="missing symbols"):
+        be._prepare_backtest_matrices(
+            {}, {"ZZZ"}, "2020-01-01", "2020-01-03", cfg, matrices
+        )
+
+    missing_open = dict(matrices)
+    missing_open["open"] = base[["AAA"]].copy()
+    with pytest.raises(KeyError):
+        be._prepare_backtest_matrices(
+            {}, {"AAA", "BBB"}, "2020-01-01", "2020-01-03", cfg, missing_open
+        )
+
+
+def test_build_adv_vector_tail_matches_full_history_reference():
+    """F-061: tail-only notional math matches full-history reference exactly."""
+    idx = pd.date_range("2020-01-01", periods=12, freq="B")
+    rng = np.random.default_rng(3)
+    close = pd.DataFrame(
+        rng.uniform(50.0, 150.0, size=(12, 2)),
+        index=idx,
+        columns=["AAA", "BBB"],
+    )
+    volume = pd.DataFrame(
+        rng.uniform(1e5, 1e6, size=(12, 2)),
+        index=idx,
+        columns=["AAA", "BBB"],
+    )
+    cfg = UltimateConfig(ADV_LOOKBACK=4)
+    date = idx[-1]
+    signal_date = idx[-2]
+
+    adv, notional = be.build_adv_vector(
+        ["AAA", "BBB"], close, volume, date, cfg=cfg, return_notional=True
+    )
+
+    close_sub = close.loc[:signal_date]
+    volume_sub = volume.loc[:signal_date]
+    expected_full_notional = (
+        close_sub[["AAA", "BBB"]] * volume_sub[["AAA", "BBB"]]
+    ).clip(lower=0)
+    expected_adv = (
+        expected_full_notional.iloc[-cfg.ADV_LOOKBACK:]
+        .mean(axis=0, skipna=True)
+        .values
+    )
+
+    np.testing.assert_allclose(adv, expected_adv, rtol=0, atol=1e-12)
+    pd.testing.assert_frame_equal(
+        notional, expected_full_notional.iloc[-cfg.ADV_LOOKBACK:]
+    )
+
+
+def test_build_adv_vector_fallback_preserves_full_history_volume_semantics():
+    """F-061: all-NaN fallback still inspects complete pre-signal volume."""
+    from types import SimpleNamespace
+
+    idx = pd.date_range("2020-01-01", periods=10, freq="B")
+    close = pd.DataFrame({"AAA": np.full(10, 100.0)}, index=idx)
+    cfg = SimpleNamespace(ADV_LOOKBACK=3, ADV_FALLBACK=12345.0)
+
+    volume_tail_nan = pd.DataFrame({"AAA": np.ones(10) * 1e6}, index=idx)
+    # The three rows ending at T-1 (the ADV signal date) are all NaN.
+    volume_tail_nan.iloc[-4:-1] = np.nan
+    adv_partial, _ = be.build_adv_vector(
+        ["AAA"], close, volume_tail_nan, idx[-1], cfg=cfg, return_notional=True
+    )
+    assert adv_partial[0] == 0.0
+
+    volume_all_nan = pd.DataFrame({"AAA": np.full(10, np.nan)}, index=idx)
+    adv_all, _ = be.build_adv_vector(
+        ["AAA"], close, volume_all_nan, idx[-1], cfg=cfg, return_notional=True
+    )
+    assert adv_all[0] == pytest.approx(12345.0)
+
+    cfg_no_fallback = SimpleNamespace(ADV_LOOKBACK=3, ADV_FALLBACK=0.0)
+    adv_no_fb, _ = be.build_adv_vector(
+        ["AAA"], close, volume_all_nan, idx[-1], cfg=cfg_no_fallback,
+        return_notional=True,
+    )
+    assert adv_no_fb[0] == 0.0
+
+
+def test_backtest_run_precomputes_ewm_once_and_bounds_context_history(monkeypatch):
+    """F-059/F-062: one EWM precompute per run; bounded context reconstructs."""
+    import momentum_engine as me
+
+    n_days = 170
+    idx = pd.date_range("2020-01-02", periods=n_days, freq="B")
+    symbols = ["AAA", "BBB"]
+    rng = np.random.default_rng(5)
+    rets = rng.normal(0.0005, 0.01, size=(n_days, len(symbols)))
+    returns = pd.DataFrame(rets, index=idx, columns=symbols)
+    close = pd.DataFrame(100.0 * np.exp(np.cumsum(rets, axis=0)), index=idx, columns=symbols)
+    volume = pd.DataFrame(1e6, index=idx, columns=symbols)
+    cfg = UltimateConfig(
+        SIGNAL_LAG_DAYS=3,
+        HISTORY_GATE=20,
+        KNIFE_WINDOW=10,
+        CVAR_LOOKBACK=15,
+        GHOST_VOL_LOOKBACK=5,
+        MAX_POSITIONS=1,
+        ADV_LOOKBACK=5,
+        CVAR_MIN_HISTORY=5,
+        REBALANCE_FREQ="D",
+    )
+    bt = be.BacktestEngine(InstitutionalRiskEngine(cfg), initial_cash=1e6)
+    captured = []
+
+    def fake_pipeline(ctx):
+        captured.append(ctx)
+        return RebalancePipelineResult(
+            total_slippage=0.0,
+            applied_decay=False,
+            optimization_succeeded=True,
+            soft_cvar_breach=False,
+            target_weights=np.zeros(len(ctx.active_symbols)),
+        )
+
+    monkeypatch.setattr(be, "run_rebalance_pipeline", fake_pipeline)
+
+    ewm_calls = []
+    original_ewm = pd.DataFrame.ewm
+
+    def counted_ewm(self, *args, **kwargs):
+        if "halflife" in kwargs:
+            ewm_calls.append(kwargs["halflife"])
+        return original_ewm(self, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "ewm", counted_ewm)
+
+    rebal_dates = pd.DatetimeIndex([idx[145], idx[155]])
+    log_rets_arr = np.log1p(returns).replace([np.inf, -np.inf], np.nan).values
+    bt.run(
+        close,
+        volume,
+        returns,
+        rebal_dates,
+        start_date=str(idx[0].date()),
+        end_date=str(idx[-1].date()),
+        open_px=close,
+        high_px=close,
+        low_px=close,
+        log_rets_arr=log_rets_arr,
+    )
+
+    assert ewm_calls == [cfg.HALFLIFE_FAST, cfg.HALFLIFE_SLOW]
+    assert len(captured) == 2
+    tail_window = be._log_rets_tail_window(cfg)
+    full = pd.DataFrame(log_rets_arr, index=returns.index, columns=symbols)
+    fast_all = full.ewm(halflife=cfg.HALFLIFE_FAST).mean()
+
+    for ctx, date in zip(captured, rebal_dates):
+        hist_rows = close.index.get_loc(date)
+        expected_full = full.iloc[:hist_rows]
+        assert len(ctx.log_rets) == min(hist_rows, tail_window)
+        assert len(ctx.log_rets) < hist_rows
+        pd.testing.assert_frame_equal(
+            ctx.log_rets, expected_full.iloc[-tail_window:]
+        )
+        signal_row = (hist_rows - 1) - cfg.SIGNAL_LAG_DAYS
+        np.testing.assert_allclose(
+            ctx.precomputed_fast_ema, fast_all.iloc[signal_row].values
+        )
+        reconstructed = me._materialize_full_log_rets(ctx, symbols)
+        pd.testing.assert_frame_equal(reconstructed, expected_full)

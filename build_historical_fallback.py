@@ -3,22 +3,16 @@ build_historical_fallback.py
 ============================
 Generate point-in-time (PIT) universe parquets for survivorship-safe backtests.
 
-BUG FIXES (murder board):
-- FIX-MB-DUPNS: The module previously defined normalize_ns_ticker() twice at module level. The
-  second definition (line ~130) silently shadowed the first. Both were identical
-  in the original code, but any future edit to one would not affect the other.
-  Fixed by removing the duplicate; a single definition is kept at the top of
-  the module and referenced everywhere.
-- FIX-MB-HYBRIDMERGE: The vol-gate row retention condition in the hybrid Wayback
-  merge had an off-by-one: vol-gate rows exactly on the last Wayback date were
-  kept by both branches (the "before all Wayback dates" branch checked <=, not <)
-  creating a duplicate row. The condition is now strictly:
-    - Keep if strictly before the FIRST Wayback date (no Wayback anchor yet).
-    - Keep if strictly after the LAST Wayback date (future coverage).
-    - Drop otherwise (covered by a Wayback anchor).
+Downloads Wayback Machine snapshots of the official NSE Nifty 500 constituent
+CSV, merges them with quarterly volume-gated snapshots built from the current
+constituent list, and writes data/historical_nifty500.parquet plus its
+companion CSV. When Wayback snapshots are unavailable it falls back to
+ADNV-ranked approximate snapshots or the volume-gate baseline. NSE Total is
+built from the current equity list with the volume-gate method only.
 """
 from __future__ import annotations
 
+import osqp_preimport  # noqa: F401 # MUST be first to prevent Windows Access Violation
 import argparse
 import importlib.util
 import io
@@ -29,9 +23,6 @@ import time
 import random
 from pathlib import Path
 from typing import List, Optional
-
-import io as _io_mod
-import time as _time_mod
 
 # OSQP must be imported BEFORE numpy/pandas on Python 3.13/Windows to avoid
 # a silent ABI crash (exit code 0xC0000005). momentum_engine imports osqp,
@@ -66,7 +57,14 @@ def _bootstrap_env() -> None:
     load_dotenv()
 
 
-_bootstrap_env()
+def _configure_runtime() -> None:
+    """Load .env and configure root logging for direct script execution."""
+    _bootstrap_env()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
 
 
 # ── Wayback Machine constants ─────────────────────────────────────────────────
@@ -74,19 +72,14 @@ _WBM_CDX_URL          = "https://web.archive.org/cdx/search/cdx"
 _WBM_FETCH_TPL        = "https://web.archive.org/web/{ts}if_/{url}"
 _WBM_MIN_SNAPSHOTS    = 2
 _WBM_SLEEP_SECS       = 0.3
+_WBM_CDX_MAX_PAGES    = 1000
 
 _NSE_N500_CSV_URLS = [
     NSE_URL_NIFTY500_INDEX_CONSTITUENT_CSV,
     NSE_URL_NIFTY500_CSV,
     "https://www1.nseindia.com/content/indices/ind_nifty500list.csv",
 ]
-_NSE_N500_CSV_URL = _NSE_N500_CSV_URLS[0]
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="[%(asctime)s] %(levelname)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
 logger = logging.getLogger(__name__)
 
 DATA_DIR = Path("data")
@@ -118,21 +111,19 @@ NIFTY50_CORE = [
     "LT", "HDFC",
 ]
 
-_NSE_SESSION: "requests.Session | None" = None  # FIX-10
+_NSE_SESSION: "requests.Session | None" = None
 _NSE_SESSION_LOCK = threading.Lock()
 
 
-# FIX-MB-DUPNS: Single canonical definition of normalize_ns_ticker(). The original module had
-# two definitions; the second shadowed the first. Removed the duplicate.
 def _get_nse_session() -> requests.Session:
     """Retrieve or create the singleton HTTP session used for NSE requests."""
     global _NSE_SESSION
     with _NSE_SESSION_LOCK:
-        if _NSE_SESSION is None:  # FIX-10
-            _NSE_SESSION = requests.Session()  # FIX-10
+        if _NSE_SESSION is None:
+            _NSE_SESSION = requests.Session()
             try:
-                _NSE_SESSION.get("https://www.nseindia.com", headers=NSE_HEADERS, timeout=10)  # FIX-10
-                time.sleep(0.5)  # FIX-10
+                _NSE_SESSION.get("https://www.nseindia.com", headers=NSE_HEADERS, timeout=10)
+                time.sleep(0.5)
             except Exception:
                 pass
     return _NSE_SESSION
@@ -152,14 +143,14 @@ def _invalidate_nse_session() -> None:
 
 def _fetch_with_retry(url: str, retries: int = 3, delay: float = 2.0) -> Optional[requests.Response]:
     """GET with exponential backoff. Returns Response or None on failure."""
-    session = _get_nse_session()  # FIX-10
+    session = _get_nse_session()
     for attempt in range(retries):
         try:
             resp = session.get(url, headers=NSE_HEADERS, timeout=20)
             if resp.status_code == 200 and len(resp.content) > 100:
                 return resp
             logger.warning("  [%s] HTTP %d, attempt %d/%d", url[:60], resp.status_code, attempt + 1, retries)
-        except requests.ConnectionError as exc:
+        except requests.ConnectionError:
             logger.warning("  [%s] ConnectionError, invalidating session, attempt %d/%d", url[:60], attempt + 1, retries, exc_info=True)
             _invalidate_nse_session()
             if attempt < retries - 1:
@@ -167,7 +158,7 @@ def _fetch_with_retry(url: str, retries: int = 3, delay: float = 2.0) -> Optiona
         except Exception as _:
             logger.warning("  [%s] %s, attempt %d/%d", url[:60], _, attempt + 1, retries, exc_info=True)
         if attempt < retries - 1:
-            time.sleep(delay * (2 ** attempt) + random.uniform(0, 0.5))  # FIX-2
+            time.sleep(delay * (2 ** attempt) + random.uniform(0, 0.5))
     return None
 
 
@@ -177,10 +168,9 @@ def _wbm_cdx_timestamps(nse_url: str, start_year: int = 2015) -> list[str]:
     """
     Return one Wayback timestamp per month for the given Nifty500 CSV URL.
 
-    FIX-TRUE-PIT-01:
-    Some historical captures exist under HTTP vs HTTPS (or wildcard scheme),
-    so querying only one exact URL can massively undercount archival coverage.
-    We now query multiple URL patterns and then collapse to one snapshot per
+    Some historical captures exist under HTTP vs HTTPS (or the wildcard
+    scheme), so querying only one exact URL can massively undercount archival
+    coverage. Query multiple URL patterns, then collapse to one snapshot per
     month in Python (earliest snapshot in each month) for stable PIT anchors.
     """
     no_scheme = nse_url.split("://", 1)[1] if "://" in nse_url else nse_url
@@ -198,10 +188,11 @@ def _wbm_cdx_timestamps(nse_url: str, start_year: int = 2015) -> list[str]:
             "filter": "statuscode:200",
             "from": str(start_year),
             "limit": "5000",
-            "showResumeKey": "true",  # FIX-6
+            "showResumeKey": "true",
         }
+        seen_resume_keys: set[str] = set()
         try:
-            while True:  # FIX-6
+            for _page in range(_WBM_CDX_MAX_PAGES):
                 resp = requests.get(
                     _WBM_CDX_URL, params=params,
                     headers={"User-Agent": "Mozilla/5.0"},
@@ -209,9 +200,9 @@ def _wbm_cdx_timestamps(nse_url: str, start_year: int = 2015) -> list[str]:
                 )
                 resp.raise_for_status()
                 rows = resp.json()
-                resume_key = None  # FIX-6
-                for row in rows[1:]:  # FIX-6
-                    if len(row) == 1:  # FIX-6
+                resume_key = None
+                for row in rows[1:]:
+                    if len(row) == 1:
                         candidate = str(row[0]).strip()
                         # Validate: not empty, not a timestamp (e.g., "20210131120000")
                         if candidate and len(candidate) > 0:
@@ -222,16 +213,30 @@ def _wbm_cdx_timestamps(nse_url: str, start_year: int = 2015) -> list[str]:
                             # Accept as resume key
                             resume_key = candidate
                         continue
-                    if len(row) >= 2 and row[1] == "200":  # FIX-6
+                    if len(row) >= 2 and row[1] == "200":
                         ts = str(row[0]).strip()
                         if len(ts) >= 8 and ts[:4].isdigit():
                             collected.add(ts)
-                if not resume_key:  # FIX-6
+                if not resume_key:
                     break
-                params["resumeKey"] = resume_key  # FIX-6
+                if resume_key in seen_resume_keys:
+                    logger.warning(
+                        "[Wayback] CDX pagination repeated resumeKey %r for %s; "
+                        "stopping to avoid an infinite loop.",
+                        resume_key, query_url,
+                    )
+                    break
+                seen_resume_keys.add(resume_key)
+                params["resumeKey"] = resume_key
+            else:
+                logger.warning(
+                    "[Wayback] CDX pagination hit the %d-page cap for %s; "
+                    "results may be truncated.",
+                    _WBM_CDX_MAX_PAGES, query_url,
+                )
         except Exception as exc:
             logger.debug("[Wayback] CDX query failed for %s: %s", query_url, exc)
-        _time_mod.sleep(_WBM_SLEEP_SECS)   # rate-limit between scheme variants  # FIX-9
+        time.sleep(_WBM_SLEEP_SECS)  # rate-limit between scheme variants
 
     month_to_ts: dict[str, str] = {}
     for ts in sorted(collected):
@@ -249,24 +254,24 @@ def _wbm_cdx_timestamps(nse_url: str, start_year: int = 2015) -> list[str]:
 def _wbm_fetch_csv(timestamp: str, original_url: str, retries: int = 3) -> pd.DataFrame | None:
     """Fetch a single Wayback snapshot and parse as CSV. Returns None on failure."""
     url = _WBM_FETCH_TPL.format(ts=timestamp, url=original_url)
-    for attempt in range(retries):  # FIX-3
+    for attempt in range(retries):
         try:
             resp = requests.get(
                 url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30
             )
             resp.raise_for_status()
-            for enc in ("utf-8", "latin-1", "cp1252"):  # FIX-3
+            for enc in ("utf-8", "latin-1", "cp1252"):
                 try:
-                    df = pd.read_csv(_io_mod.BytesIO(resp.content), encoding=enc)
-                    if not df.empty and len(df.columns) >= 3:  # FIX-3
+                    df = pd.read_csv(io.BytesIO(resp.content), encoding=enc)
+                    if not df.empty and len(df.columns) >= 3:
                         return df
                 except Exception:
                     continue
-            raise ValueError("No valid CSV decoding produced usable dataframe")  # FIX-3
+            raise ValueError("No valid CSV decoding produced usable dataframe")
         except Exception as exc:
-            logger.debug("[Wayback] fetch failed (ts=%s attempt=%d/%d): %s", timestamp, attempt + 1, retries, exc)  # FIX-3
+            logger.debug("[Wayback] fetch failed (ts=%s attempt=%d/%d): %s", timestamp, attempt + 1, retries, exc)
             if attempt < retries - 1:
-                _time_mod.sleep(2.0 * (2 ** attempt))  # FIX-3
+                time.sleep(2.0 * (2 ** attempt))
     return None
 
 
@@ -281,19 +286,19 @@ def _symbols_from_nse_csv(df: pd.DataFrame) -> list[str]:
             tickers = [t for t in (normalize_ns_ticker(s) for s in raw if s and s.upper() not in ("SYMBOL", "TICKER", "")) if t]
             if tickers:
                 return sorted(set(tickers))
-    logger.warning("[Wayback] Fallback regex parsing path entered; CSV columns: %s", list(df.columns))  # FIX-12
-    pattern = re.compile(r"^[A-Z][A-Z0-9&\-]{2,14}$")  # FIX-12
+    logger.warning("[Wayback] Fallback regex parsing path entered; CSV columns: %s", list(df.columns))
+    pattern = re.compile(r"^[A-Z][A-Z0-9&\-]{2,14}$")
     counts: dict[str, int] = {}
-    MIN_TICKER_OCCURRENCES = 2  # FIX-12
+    MIN_TICKER_OCCURRENCES = 2
     skip = {"SERIES", "ISIN", "INDUSTRY", "NAME", "SYMBOL", "TICKER"}
     for col in df.columns:
         for val in df[col].dropna().astype(str):
             v = val.strip().upper()
             if pattern.match(v) and v not in skip:
-                counts[v] = counts.get(v, 0) + 1  # FIX-12
-    found = sorted(t for t in (normalize_ns_ticker(sym) for sym, cnt in counts.items() if cnt >= MIN_TICKER_OCCURRENCES) if t)  # FIX-12
+                counts[v] = counts.get(v, 0) + 1
+    found = sorted(t for t in (normalize_ns_ticker(sym) for sym, cnt in counts.items() if cnt >= MIN_TICKER_OCCURRENCES) if t)
     if len(found) < 10:
-        logger.warning("[Wayback] Fallback regex parser yielded fewer than 10 tickers (%d).", len(found))  # FIX-12
+        logger.warning("[Wayback] Fallback regex parser yielded fewer than 10 tickers (%d).", len(found))
     return found
 
 
@@ -336,7 +341,7 @@ def fetch_nifty500_wayback(start_year: int = 2015) -> tuple[list[tuple[str, list
             df = _wbm_fetch_csv(ts, nse_url)
             if df is None:
                 failed += 1
-                _time_mod.sleep(_WBM_SLEEP_SECS * 0.5)
+                time.sleep(_WBM_SLEEP_SECS * 0.5)
                 continue
 
             tickers = _symbols_from_nse_csv(df)
@@ -346,7 +351,7 @@ def fetch_nifty500_wayback(start_year: int = 2015) -> tuple[list[tuple[str, list
 
             all_snapshots[snap_date] = tickers
             print(f"  [{i:3d}/{new}]  {snap_date}  →  {len(tickers)} tickers  ({domain})")
-            _time_mod.sleep(_WBM_SLEEP_SECS)
+            time.sleep(_WBM_SLEEP_SECS)
 
         logger.info(
             "[Wayback] %s: %d/%d new downloads failed.",
@@ -408,8 +413,8 @@ def _compute_vol_gate_snapshots(
     """
     Build volume-gated snapshots aligned to actual trading days.
 
-    FIX-SNAPSHOT-ALIGN: Maps each calendar snapshot date to the last trading day <= d
-    to ensure consistent PIT timestamps across parquet and CSV outputs.
+    Maps each calendar snapshot date to the last trading day <= d to ensure
+    consistent PIT timestamps across parquet and CSV outputs.
     """
     if end_date is None:
         raise ValueError(
@@ -440,7 +445,7 @@ def _compute_vol_gate_snapshots(
     return pd.DataFrame(
         {"tickers": rows},
         index=pd.DatetimeIndex(aligned_dates, name="date"),
-    )  # FIX-15
+    )
 
 
 def build_parquet_from_wayback(
@@ -450,8 +455,8 @@ def build_parquet_from_wayback(
     """
     Write a PIT parquet from Wayback-sourced snapshots.
 
-    FIX-CSV-FILTERED: CSV is now built from the filtered rows dict (not raw snapshots)
-    to ensure malformed date entries don't leak into the CSV output.
+    The CSV is built from the filtered rows dict (not the raw snapshots) so
+    malformed date entries don't leak into the CSV output.
     """
     output_path = DATA_DIR / f"historical_{universe_type}.parquet"
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -459,9 +464,9 @@ def build_parquet_from_wayback(
     rows: dict[pd.Timestamp, list[str]] = {}
     for date_str, tickers in snapshots:
         try:
-            ts = pd.Timestamp(date_str)  # FIX-14
+            ts = pd.Timestamp(date_str)
         except Exception as exc:
-            logger.warning("[BHF] Skipping malformed snapshot date %r: %s", date_str, exc)  # FIX-14
+            logger.warning("[BHF] Skipping malformed snapshot date %r: %s", date_str, exc)
             continue
         existing = rows.get(ts, [])
         rows[ts] = sorted(set(existing) | set(tickers))
@@ -471,7 +476,7 @@ def build_parquet_from_wayback(
     out_df = pd.DataFrame({"tickers": series})
     _to_parquet_pyarrow(out_df, output_path)
 
-    # FIX-CSV-FILTERED: Build CSV from filtered rows instead of raw snapshots
+    # Build CSV from filtered rows instead of raw snapshots
     csv_path = DATA_DIR / f"historical_{universe_type}.csv"
     csv_rows = []
     for ts in idx:
@@ -562,30 +567,30 @@ def build_parquet(
         )
     assert all(
         s.endswith(".NS") or s.startswith("^") for s in valid_trading_days.columns
-    ), "MB-15: all columns in valid_trading_days must be .NS-suffixed or index tickers"
+    ), "all columns in valid_trading_days must be .NS-suffixed or index tickers"
     output_path = DATA_DIR / f"historical_{universe_type}.parquet"
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    # BHF-02: use UTC-normalised date instead of local today() to ensure consistency
+    # Use a UTC-normalised date instead of local today() to ensure consistency
     # with the rest of the engine's TZ-naive UTC timestamps.
-    snapshot_df = _compute_vol_gate_snapshots(  # FIX-15
+    snapshot_df = _compute_vol_gate_snapshots(
         valid_trading_days=valid_trading_days,
         history_gate=history_gate,
         start_date=start_date,
         snap_freq=snap_freq,
-        end_date=end_date,  # FIX-4
+        end_date=end_date,
     )
     snapshot_dates = pd.DatetimeIndex(snapshot_df.index)
-    trading_days = pd.DatetimeIndex(valid_trading_days.index)  # FIX-8
-    aligned = []  # FIX-8
-    for d in snapshot_dates:  # FIX-8
+    trading_days = pd.DatetimeIndex(valid_trading_days.index)
+    aligned = []
+    for d in snapshot_dates:
         prior = trading_days[trading_days <= d]
         if not prior.empty:
             aligned.append(prior[-1])
-    snapshot_dates = pd.DatetimeIndex(sorted(set(aligned)), name="date")  # FIX-8
+    snapshot_dates = pd.DatetimeIndex(sorted(set(aligned)), name="date")
     if snapshot_dates.empty:
         fallback_end = end_date if end_date is not None else pd.Timestamp.now("UTC").tz_convert(None).normalize()
-        snapshot_dates = pd.DatetimeIndex([fallback_end], name="date")  # FIX-4
+        snapshot_dates = pd.DatetimeIndex([fallback_end], name="date")
 
     rows = []
     for d in snapshot_dates:
@@ -621,17 +626,17 @@ def build_csv_from_symbols(
             "Caller should pass run()-scoped TODAY_UTC for consistency."
         )
     csv_path = DATA_DIR / f"historical_{universe_type}.csv"
-    snapshot_df = _compute_vol_gate_snapshots(  # FIX-15
+    snapshot_df = _compute_vol_gate_snapshots(
         valid_trading_days=valid_trading_days,
         history_gate=history_gate,
         start_date=start_date,
         snap_freq=snap_freq,
-        end_date=end_date,  # FIX-4
+        end_date=end_date,
     )
 
-    # FIX-EMPTY-CSV: When snapshot_df is empty (no valid snapshots),
-    # apply the same fallback logic as build_parquet to ensure both
-    # artifacts describe the same build with consistent snapshot dates.
+    # When snapshot_df is empty (no valid snapshots), apply the same fallback
+    # logic as build_parquet so both artifacts describe the same build with
+    # consistent snapshot dates.
     if snapshot_df.empty:
         fallback_end = end_date if end_date is not None else pd.Timestamp.now("UTC").tz_convert(None).normalize()
         # Create a fallback snapshot with the fabricated date and empty ticker list.
@@ -682,7 +687,7 @@ def _build_adnv_ranked_snapshots(
             try:
                 if getattr(df.index, "tz", None) is not None:
                     df = df.copy()
-                    df.index = df.index.tz_convert(None)  # FIX-5
+                    df.index = df.index.tz_convert(None)
                 hist = df.loc[:ref].tail(lookback_days)
                 if len(hist) < min_trading_days:
                     continue
@@ -693,7 +698,7 @@ def _build_adnv_ranked_snapshots(
                     continue
                 scores[sym] = adnv
             except Exception as exc:
-                logger.warning("[ADNV] Skipping %s at %s: %s", sym, ref.date(), exc)  # FIX-5
+                logger.warning("[ADNV] Skipping %s at %s: %s", sym, ref.date(), exc)
                 continue
 
         ranked = sorted(scores, key=lambda x: scores[x], reverse=True)[:top_n]
@@ -742,7 +747,8 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
     Returns:
         None (writes files to disk).
     """
-    TODAY_UTC = pd.Timestamp.now("UTC").tz_convert(None).normalize()  # FIX-4
+    _configure_runtime()
+    TODAY_UTC = pd.Timestamp.now("UTC").tz_convert(None).normalize()
     want_nifty500  = universe_arg in ("both", "nifty500")
     want_nse_total = universe_arg in ("both", "nse_total")
 
@@ -778,7 +784,7 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
             symbols, start_date, TODAY_UTC.strftime("%Y-%m-%d"), cfg=cfg
         )
         vol_dict = {}
-        skipped_none, skipped_empty, skipped_no_vol = [], [], []  # FIX-11
+        skipped_none, skipped_empty, skipped_no_vol = [], [], []
         for sym, df in market_data.items():
             if df is None:
                 skipped_none.append(sym)
@@ -800,10 +806,10 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
         valid_trading_days = vol_matrix.notna().cumsum()
 
         parquet_path = build_parquet(
-            "nifty500", valid_trading_days, history_gate, start_date, end_date=TODAY_UTC  # FIX-4
+            "nifty500", valid_trading_days, history_gate, start_date, end_date=TODAY_UTC
         )
         build_csv_from_symbols(
-            "nifty500", valid_trading_days, history_gate, start_date, end_date=TODAY_UTC  # FIX-4
+            "nifty500", valid_trading_days, history_gate, start_date, end_date=TODAY_UTC
         )
 
         if snapshots:
@@ -828,7 +834,7 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
                 else:
                     src = "volume-gate (survivors-only)"
                     n_m = 0
-                print(f"    OOS {yr}  ← {src}  ({anchor.date() if eligible else 'none'}, {n_m if n_m else '~380-410'} members)")
+                print(f"    OOS {yr}  ← {src}  ({anchor.date() if eligible and anchor is not None else 'none'}, {n_m if n_m else '~380-410'} members)")
 
             df_existing = pd.read_parquet(parquet_path)
             wbm_rows: dict[pd.Timestamp, list] = {}
@@ -844,9 +850,8 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
             first_wbm = min(wbm_dates_sorted)
             last_wbm  = max(wbm_dates_sorted)
 
-            # FIX-MB-HYBRIDMERGE: Retention condition corrected to strict
-            # inequalities so vol-gate rows on the exact Wayback boundary dates
-            # are not double-included (creating duplicate parquet rows).
+            # Use strict inequalities so vol-gate rows on the exact Wayback
+            # boundary dates are not double-included (duplicate parquet rows).
             # Rule:
             #   Keep if date < first_wbm  → no Wayback anchor exists yet for this period.
             #   Keep if date > last_wbm   → beyond all Wayback coverage (future data).
@@ -880,10 +885,9 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
             _atomic_write_csv(pd.DataFrame(csv_rows), csv_path, index=False)
 
             logger.info(
-                # FIX-MB2-WBMMERGE: Previously used len(df_existing) for the
-                # volume-gate count, but after FIX-MB-HYBRIDMERGE only a subset of
-                # df_existing rows are kept (those strictly outside the Wayback range).
-                # The correct count is len(kept_vg_dates).
+                # Only a subset of df_existing rows are kept (those strictly
+                # outside the Wayback range), so report len(kept_vg_dates) rather
+                # than len(df_existing) for the volume-gate count.
                 "[Hybrid] Merged parquet: %d total snapshots "
                 "(%d Wayback + %d volume-gate kept). Written → %s",
                 len(out_df), len(wbm_rows), len(kept_vg_dates), parquet_path,
@@ -897,7 +901,7 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
                 market_data=market_data,
                 start_date=start_date,
                 top_n=500,
-                end_date=TODAY_UTC,  # FIX-4
+                end_date=TODAY_UTC,
             )
             non_empty = int(sum(bool(x) for x in adnv_df["tickers"]))
             if non_empty > 0:
@@ -928,7 +932,7 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
         print()
         print(f"  ✓ {parquet_path}  |  {n_snaps} snapshots  |  ~{n_syms} symbols/first-non-empty-snapshot")
 
-        # FIX-13: Default IPO_DATES now includes POLICYBAZAAR.NS
+        # Default IPO dates used when the config does not provide IPO_DATES.
         ipo_dates: dict = getattr(cfg, "IPO_DATES", {
             "ZOMATO.NS": "2021-07-23",
             "NYKAA.NS":  "2021-11-10",
@@ -936,7 +940,7 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
             "POLICYBAZAAR.NS": "2021-11-15",
             "IREDA.NS":  "2023-11-29",
         })
-        # FIX-DEFENSIVE-PARSE: Defensive late_joiners construction with malformed date handling
+        # Build late_joiners defensively, skipping malformed IPO date entries.
         late_joiners = set()
         for sym, dt in ipo_dates.items():
             try:
@@ -991,10 +995,10 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
                 -(-len(symbols) // CHUNK_SIZE),
                 len(chunk),
             )
-        market_data = all_market_data  # FIX-7
+        market_data = all_market_data
 
         vol_dict = {}
-        skipped_none, skipped_empty, skipped_no_vol = [], [], []  # FIX-11
+        skipped_none, skipped_empty, skipped_no_vol = [], [], []
         for sym, df in market_data.items():
             if df is None:
                 skipped_none.append(sym)
@@ -1017,10 +1021,10 @@ def run(universe_arg: str = "both", start_date: str = "2015-01-01") -> None:
         valid_trading_days = vol_matrix.notna().cumsum()
 
         parquet_path = build_parquet(
-            "nse_total", valid_trading_days, history_gate, start_date, end_date=TODAY_UTC  # FIX-4
+            "nse_total", valid_trading_days, history_gate, start_date, end_date=TODAY_UTC
         )
         build_csv_from_symbols(
-            "nse_total", valid_trading_days, history_gate, start_date, end_date=TODAY_UTC  # FIX-4
+            "nse_total", valid_trading_days, history_gate, start_date, end_date=TODAY_UTC
         )
 
         df_check = pd.read_parquet(parquet_path)
@@ -1065,20 +1069,3 @@ def _parse_args(argv=None):
 if __name__ == "__main__":
     args = _parse_args()
     run(universe_arg=args.universe, start_date=args.start)
-
-# VERIFICATION CHECKLIST
-# FIX-1  : grep '_to_parquet_pyarrow\|to_csv' — every write uses .tmp + os.replace
-# FIX-2  : grep 'time.sleep' in _fetch_with_retry — uses 2**attempt
-# FIX-3  : grep '_wbm_fetch_csv' — has for-attempt loop with exponential sleep
-# FIX-4  : grep 'Timestamp.today' — zero occurrences; TODAY_UTC defined in run()
-# FIX-5  : grep 'tz_convert(None)' in _build_adnv_ranked_snapshots — present
-# FIX-6  : grep 'resumeKey' — pagination loop present in _wbm_cdx_timestamps
-# FIX-7  : grep 'CHUNK_SIZE' — chunked loop in NSE-Total block of run()
-# FIX-8  : grep 'aligned_dates\|trading_days' in build_parquet — present
-# FIX-9  : grep '_WBM_SLEEP_SECS' after each scheme-variant query — present
-# FIX-10 : grep '_NSE_SESSION\|_get_nse_session' — singleton helper present
-# FIX-11 : grep 'skipped_none\|skipped_empty\|skipped_no_vol' — present in run()
-# FIX-12 : grep 'MIN_TICKER_OCCURRENCES\|{2,14}' — present in _symbols_from_nse_csv
-# FIX-13 : grep 'IPO_DATES\|ipo_dates' — dynamic derivation in run()
-# FIX-14 : grep 'malformed snapshot date' — guarded in build_parquet_from_wayback
-# FIX-15 : grep '_compute_vol_gate_snapshots' — helper extracted and called

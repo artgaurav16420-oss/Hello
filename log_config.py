@@ -23,6 +23,7 @@ PROD-FIX-5: Structured logging with correlation IDs.
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import logging
 import math
@@ -258,7 +259,6 @@ class JsonFormatter(logging.Formatter):
         are available on every ``LogRecord`` without calling ``time.strftime``.
         The result is always UTC and always carries sub-millisecond precision.
         """
-        import datetime as _dt
         base = _dt.datetime.fromtimestamp(record.created, tz=_dt.timezone.utc)
         return base.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
