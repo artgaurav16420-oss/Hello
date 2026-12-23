@@ -200,15 +200,19 @@ def build_sector_labels(
     if not sector_map:
         return None
     raw_labels = [sector_map.get(sym, "Unknown") for sym in active_symbols]
-    if all(
-        isinstance(v, (int, np.integer)) and not isinstance(v, bool)
-        for v in raw_labels
-    ):
-        return np.array([int(v) for v in raw_labels], dtype=int)
+    int_labels = [
+        int(v) for v in raw_labels
+        if isinstance(v, (int, np.integer)) and not isinstance(v, bool)
+    ]
+    if len(int_labels) == len(raw_labels):
+        return np.array(int_labels, dtype=int)
     known_sectors = sorted(
         {v for v in raw_labels if isinstance(v, str) and v and v != "Unknown"}
     )
-    sec_idx = {s: i for i, s in enumerate(known_sectors)}
+    string_offset = max(0, max(int_labels, default=-1) + 1)
+    sec_idx = {
+        s: string_offset + i for i, s in enumerate(known_sectors)
+    }
     return np.array(
         [
             int(v) if isinstance(v, (int, np.integer)) and not isinstance(v, bool)

@@ -1835,6 +1835,16 @@ def test_build_sector_labels_preserves_integer_sector_maps():
     np.testing.assert_array_equal(labels, [0, 0])
 
 
+def test_build_sector_labels_offsets_string_sectors_past_integer_labels():
+    labels = build_sector_labels(
+        ["AAA.NS", "BBB.NS", "CCC.NS", "DDD.NS"],
+        {"AAA.NS": 0, "BBB.NS": "Energy", "CCC.NS": "IT"},
+    )
+
+    assert labels is not None
+    np.testing.assert_array_equal(labels, [0, 1, 2, -1])
+
+
 def test_raw_rets_empty_after_sanitization_handles_empty_and_nonfinite():
     assert raw_rets_empty_after_sanitization(pd.DataFrame()) is True
     assert raw_rets_empty_after_sanitization(
@@ -2073,7 +2083,7 @@ def test_momentum_engine_import_preloads_osqp_before_numeric_stack_without_side_
     code = textwrap.dedent(
         """
         import builtins
-        import osqp_preimport  # noqa: F401 - pre-import native stack on Windows
+        import osqp  # pre-import native stack on every platform
         import pandas  # pre-imported to isolate engine side effects
         import sys
         import warnings
